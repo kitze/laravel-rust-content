@@ -1,7 +1,7 @@
 <!-- readme-sync:repo:start -->
 # laravel\-rust\-content
 
-Zero\-latency embedded Markdown and YAML frontmatter content engine for Laravel for Rust: GFM rendering, TOC anchors, search/pagination, RSS 2\.0 & Atom 1\.0 feeds, and sitemap helpers\.
+Zero\-latency embedded Markdown and YAML frontmatter content engine for Laravel for Rust: GFM rendering, TOC anchors, search/pagination, RSS 2\.0 &amp; Atom 1\.0 feeds, and sitemap helpers\.
 <!-- readme-sync:repo:end -->
 
 <!-- readme-sync:header:start -->
