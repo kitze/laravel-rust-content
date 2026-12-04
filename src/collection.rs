@@ -1,0 +1,971 @@
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use laravel::head::{Head, OgImage, OgType};
+use serde::{Deserialize, Serialize};
+use url::Url;
+
+use crate::config::{DEFAULT_POSTS_PER_PAGE, RenderOptions};
+use crate::error::ContentError;
+use crate::frontmatter::{
+    Frontmatter, derive_slug_from_source, parse_frontmatter, slugify, split_frontmatter,
+    validate_slug,
+};
+use crate::markdown::{Heading, render_markdown};
+
+/// A fully parsed and compiled Markdown content document (blog post, changelog entry, doc page).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContentDocument {
+    /// Parsed frontmatter metadata (flattened into JSON for ergonomic Inertia props).
+    #[serde(flatten)]
+    pub frontmatter: Frontmatter,
+    /// Original source identifier (e.g. `"hello-world.mdx"` or `"guides/intro.md"`).
+    pub source_path: String,
+    /// Raw Markdown body after stripping frontmatter.
+    pub markdown: String,
+    /// Compiled HTML body with heading `id` anchors and `language-*` code block classes.
+    pub html: String,
+    /// Extracted heading hierarchy for table-of-contents navigation.
+    pub toc: Vec<Heading>,
+    /// Auto-generated or `<!-- more -->` plain-text excerpt.
+    pub excerpt: String,
+    /// Total word count of the plain-text body.
+    pub word_count: usize,
+    /// Estimated reading time in whole minutes (minimum `1`).
+    pub reading_time_minutes: u32,
+    /// Plain text representation kept out of JSON props by default, used for fast in-memory search.
+    #[serde(skip)]
+    pub(crate) plain_text: String,
+}
+
+/// Lightweight metadata projection of a [`ContentDocument`] without `markdown`/`html`, ideal for
+/// blog index pages, sidebars, and Inertia lists.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContentSummary {
+    #[serde(flatten)]
+    pub frontmatter: Frontmatter,
+    pub excerpt: String,
+    pub word_count: usize,
+    pub reading_time_minutes: u32,
+}
+
+impl ContentDocument {
+    /// Parses a single Markdown document with optional YAML frontmatter using default [`RenderOptions`].
+    pub fn parse(source_name: &str, raw: &str) -> Result<Self, ContentError> {
+        Self::parse_with_options(source_name, raw, &RenderOptions::default())
+    }
+
+    /// Parses a single Markdown document with custom [`RenderOptions`].
+    pub fn parse_with_options(
+        source_name: &str,
+        raw: &str,
+        options: &RenderOptions,
+    ) -> Result<Self, ContentError> {
+        let split = split_frontmatter(source_name, raw)?;
+        let rendered = render_markdown(split.body, options);
+
+        let mut frontmatter = match split.frontmatter_yaml {
+            Some(yaml) => {
+                let require_title =
+                    options.require_frontmatter_title && rendered.first_h1.is_none();
+                parse_frontmatter(source_name, yaml, None, require_title)?
+            }
+            None => {
+                let slug = validate_slug(source_name, &derive_slug_from_source(source_name))?;
+                Frontmatter {
+                    slug,
+                    extra: serde_json::Value::Object(serde_json::Map::new()),
+                    ..Frontmatter::default()
+                }
+            }
+        };
+
+        if frontmatter.title.is_empty() {
+            if let Some(h1) = &rendered.first_h1 {
+                frontmatter.title = h1.clone();
+            } else if options.require_frontmatter_title {
+                return Err(ContentError::MissingField {
+                    source_name: source_name.to_owned(),
+                    field: "title".to_owned(),
+                });
+            } else {
+                frontmatter.title = humanize_slug(&frontmatter.slug);
+            }
+        }
+
+        let excerpt = if rendered.excerpt.is_empty() {
+            frontmatter.description.clone().unwrap_or_default()
+        } else {
+            rendered.excerpt
+        };
+
+        Ok(Self {
+            frontmatter,
+            source_path: source_name.to_owned(),
+            markdown: split.body.to_owned(),
+            html: rendered.html,
+            toc: rendered.toc,
+            excerpt,
+            word_count: rendered.word_count,
+            reading_time_minutes: rendered.reading_time_minutes,
+            plain_text: rendered.plain_text,
+        })
+    }
+
+    /// Canonical slug of this document.
+    #[must_use]
+    pub fn slug(&self) -> &str {
+        &self.frontmatter.slug
+    }
+
+    /// Document title.
+    #[must_use]
+    pub fn title(&self) -> &str {
+        &self.frontmatter.title
+    }
+
+    /// Returns `true` when the document is published (`!draft`).
+    #[must_use]
+    pub fn is_published(&self) -> bool {
+        !self.frontmatter.draft
+    }
+
+    /// Returns `frontmatter.description` if non-empty, otherwise falls back to the computed `excerpt`.
+    #[must_use]
+    pub fn summary_text(&self) -> &str {
+        self.frontmatter
+            .description
+            .as_deref()
+            .filter(|d| !d.trim().is_empty())
+            .unwrap_or(&self.excerpt)
+    }
+
+    /// Returns the most recent timestamp string (`updated` if set, otherwise `date`).
+    #[must_use]
+    pub fn last_modified(&self) -> Option<&str> {
+        self.frontmatter
+            .updated
+            .as_deref()
+            .or(self.frontmatter.date.as_deref())
+    }
+
+    /// Builds a lightweight [`ContentSummary`] without full Markdown or HTML body.
+    #[must_use]
+    pub fn to_summary(&self) -> ContentSummary {
+        ContentSummary {
+            frontmatter: self.frontmatter.clone(),
+            excerpt: self.excerpt.clone(),
+            word_count: self.word_count,
+            reading_time_minutes: self.reading_time_minutes,
+        }
+    }
+
+    /// Builds SEO + OpenGraph [`laravel::head::Head`] metadata for this document.
+    ///
+    /// Pass `canonical_url` as either a path (`"/blog/hello-world"`) or full URL
+    /// (`"https://example.com/blog/hello-world"`).
+    pub fn head(&self, canonical_url: &str) -> Head {
+        let mut head = Head::new()
+            .title(&self.frontmatter.title)
+            .description(self.summary_text())
+            .canonical_url(canonical_url)
+            .og_type(OgType::Article);
+
+        if let Some(cover) = &self.frontmatter.cover {
+            head = head.og_image(OgImage::new(cover).alt(&self.frontmatter.title));
+        }
+        if let Some(date) = &self.frontmatter.date {
+            head = head.meta("article:published_time", date);
+        }
+        if let Some(updated) = &self.frontmatter.updated {
+            head = head.meta("article:modified_time", updated);
+        }
+        if let Some(author) = &self.frontmatter.author {
+            head = head.meta("article:author", author);
+        }
+        if let Some(category) = &self.frontmatter.category {
+            head = head.meta("article:section", category);
+        }
+        head
+    }
+}
+
+/// Tag aggregate returned by [`ContentCollection::tags`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TagCount {
+    pub tag: String,
+    pub slug: String,
+    pub count: usize,
+}
+
+/// Category aggregate returned by [`ContentCollection::categories`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CategoryCount {
+    pub category: String,
+    pub slug: String,
+    pub count: usize,
+}
+
+/// Previous (older) and next (newer) published documents adjacent to a given slug.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AdjacentDocuments<'a> {
+    /// The older published document chronologically preceding this one.
+    pub previous: Option<&'a ContentDocument>,
+    /// The newer published document chronologically following this one.
+    pub next: Option<&'a ContentDocument>,
+}
+
+/// Paginated slice of content items.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContentPage<T> {
+    pub items: Vec<T>,
+    pub page: usize,
+    pub per_page: usize,
+    pub page_count: usize,
+    pub total: usize,
+    pub has_prev: bool,
+    pub has_next: bool,
+}
+
+/// Filter + pagination query for browsing a [`ContentCollection`] (mirrors `gifs` `browsePosts`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowseQuery {
+    pub page: Option<usize>,
+    pub per_page: Option<usize>,
+    pub tag: Option<String>,
+    pub category: Option<String>,
+    pub search: Option<String>,
+    #[serde(default)]
+    pub include_drafts: bool,
+}
+
+/// Result returned by [`ContentCollection::browse`].
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowseResult<T> {
+    pub items: Vec<T>,
+    pub page: usize,
+    pub per_page: usize,
+    pub page_count: usize,
+    pub total: usize,
+    pub active_tag: Option<String>,
+    pub active_category: Option<String>,
+    pub search: Option<String>,
+    pub tags: Vec<TagCount>,
+    pub categories: Vec<CategoryCount>,
+}
+
+/// Sitemap entry compatible with `laravel-rust-sitemaps` (`SitemapUrl` / `SitemapBuilder`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SitemapEntry {
+    pub loc: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lastmod: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub changefreq: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub priority: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
+}
+
+/// Zero-latency in-memory collection of parsed Markdown + YAML frontmatter documents.
+///
+/// Load at startup from compile-time `include_str!` slices via [`Self::from_embedded`] or from a
+/// filesystem directory via [`Self::from_dir`], and register in the Laravel container as a
+/// singleton (`Arc<ContentCollection>`).
+#[derive(Debug, Clone, Default)]
+pub struct ContentCollection {
+    /// Sorted newest-first (by `date` descending, then `slug` ascending).
+    documents: Vec<ContentDocument>,
+    /// Fast `O(1)` lookup by canonical slug.
+    by_slug: HashMap<String, usize>,
+}
+
+impl ContentCollection {
+    /// Creates an empty collection.
+    #[must_use]
+    pub fn empty() -> Self {
+        Self::default()
+    }
+
+    /// Loads a collection from compile-time embedded `(source_name, markdown)` slices (e.g.
+    /// `&[("hello-world.md", include_str!("../content/blog/hello-world.md"))]`).
+    pub fn from_embedded(entries: &[(&str, &str)]) -> Result<Self, ContentError> {
+        Self::from_embedded_with_options(entries, &RenderOptions::default())
+    }
+
+    /// Loads a collection from compile-time embedded slices using custom [`RenderOptions`].
+    pub fn from_embedded_with_options(
+        entries: &[(&str, &str)],
+        options: &RenderOptions,
+    ) -> Result<Self, ContentError> {
+        let mut docs = Vec::with_capacity(entries.len());
+        for (name, raw) in entries {
+            docs.push(ContentDocument::parse_with_options(name, raw, options)?);
+        }
+        Self::from_documents(docs)
+    }
+
+    /// Recursively loads all `.md`, `.mdx`, and `.markdown` files under `dir`.
+    ///
+    /// Skips dotfiles/hidden directories and rejects symlinks that resolve outside `dir`.
+    pub fn from_dir(dir: impl AsRef<Path>) -> Result<Self, ContentError> {
+        Self::from_dir_with_options(dir, &RenderOptions::default())
+    }
+
+    /// Recursively loads Markdown files from `dir` with custom [`RenderOptions`].
+    pub fn from_dir_with_options(
+        dir: impl AsRef<Path>,
+        options: &RenderOptions,
+    ) -> Result<Self, ContentError> {
+        let root = dir.as_ref();
+        let canonical_root = fs::canonicalize(root).map_err(|source| ContentError::Io {
+            path: root.to_path_buf(),
+            source,
+        })?;
+
+        let mut files = Vec::new();
+        collect_markdown_files(&canonical_root, &canonical_root, &mut files)?;
+        files.sort();
+
+        let mut docs = Vec::with_capacity(files.len());
+        for full_path in files {
+            let rel = full_path
+                .strip_prefix(&canonical_root)
+                .unwrap_or(&full_path);
+            let source_name = rel.to_string_lossy().replace('\\', "/");
+            let raw = fs::read_to_string(&full_path).map_err(|source| ContentError::Io {
+                path: full_path.clone(),
+                source,
+            })?;
+            docs.push(ContentDocument::parse_with_options(
+                &source_name,
+                &raw,
+                options,
+            )?);
+        }
+
+        Self::from_documents(docs)
+    }
+
+    /// Builds an indexed, deterministically sorted collection from pre-parsed documents.
+    pub fn from_documents(mut documents: Vec<ContentDocument>) -> Result<Self, ContentError> {
+        // Sort newest date first; undated docs come last; ties break by slug ascending.
+        documents.sort_by(|a, b| {
+            let date_a = a.frontmatter.date.as_deref();
+            let date_b = b.frontmatter.date.as_deref();
+            match (date_b, date_a) {
+                (Some(db), Some(da)) => db.cmp(da).then_with(|| a.slug().cmp(b.slug())),
+                (Some(_), None) => std::cmp::Ordering::Greater,
+                (None, Some(_)) => std::cmp::Ordering::Less,
+                (None, None) => a.slug().cmp(b.slug()),
+            }
+        });
+
+        let mut by_slug = HashMap::with_capacity(documents.len());
+        for (idx, doc) in documents.iter().enumerate() {
+            if by_slug.insert(doc.slug().to_owned(), idx).is_some() {
+                return Err(ContentError::DuplicateSlug {
+                    slug: doc.slug().to_owned(),
+                });
+            }
+        }
+
+        Ok(Self { documents, by_slug })
+    }
+
+    /// Total number of documents in the collection (including drafts).
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.documents.len()
+    }
+
+    /// Returns `true` when the collection contains no documents.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.documents.is_empty()
+    }
+
+    /// All documents (including drafts), sorted newest-first.
+    #[must_use]
+    pub fn all(&self) -> &[ContentDocument] {
+        &self.documents
+    }
+
+    /// Published documents (`!draft`), sorted newest-first.
+    #[must_use]
+    pub fn published(&self) -> Vec<&ContentDocument> {
+        self.documents
+            .iter()
+            .filter(|doc| doc.is_published())
+            .collect()
+    }
+
+    /// Published documents whose `date` (if present) is on or before `as_of_iso` (e.g. `"2026-12-04"`).
+    #[must_use]
+    pub fn published_as_of(&self, as_of_iso: &str) -> Vec<&ContentDocument> {
+        self.documents
+            .iter()
+            .filter(|doc| {
+                doc.is_published()
+                    && doc
+                        .frontmatter
+                        .date
+                        .as_deref()
+                        .is_none_or(|d| d <= as_of_iso)
+            })
+            .collect()
+    }
+
+    /// Draft documents (`draft == true`), sorted newest-first.
+    #[must_use]
+    pub fn drafts(&self) -> Vec<&ContentDocument> {
+        self.documents
+            .iter()
+            .filter(|doc| doc.frontmatter.draft)
+            .collect()
+    }
+
+    /// Looks up any document (including drafts) by canonical slug.
+    #[must_use]
+    pub fn get(&self, slug: &str) -> Option<&ContentDocument> {
+        let key = slug.trim().trim_matches('/');
+        self.by_slug.get(key).map(|&idx| &self.documents[idx])
+    }
+
+    /// Looks up a published document by canonical slug (returns `None` for drafts).
+    #[must_use]
+    pub fn get_published(&self, slug: &str) -> Option<&ContentDocument> {
+        self.get(slug).filter(|doc| doc.is_published())
+    }
+
+    /// Published documents matching `tag` (case-insensitive or matching tag slug).
+    #[must_use]
+    pub fn by_tag(&self, tag: &str) -> Vec<&ContentDocument> {
+        let needle = tag.trim();
+        if needle.is_empty() {
+            return Vec::new();
+        }
+        let needle_slug = slugify(needle);
+        self.documents
+            .iter()
+            .filter(|doc| {
+                doc.is_published()
+                    && doc
+                        .frontmatter
+                        .tags
+                        .iter()
+                        .any(|t| t.eq_ignore_ascii_case(needle) || slugify(t) == needle_slug)
+            })
+            .collect()
+    }
+
+    /// Published documents matching `category` (case-insensitive or matching category slug).
+    #[must_use]
+    pub fn by_category(&self, category: &str) -> Vec<&ContentDocument> {
+        let needle = category.trim();
+        if needle.is_empty() {
+            return Vec::new();
+        }
+        let needle_slug = slugify(needle);
+        self.documents
+            .iter()
+            .filter(|doc| {
+                doc.is_published()
+                    && doc.frontmatter.category.as_deref().is_some_and(|c| {
+                        c.eq_ignore_ascii_case(needle) || slugify(c) == needle_slug
+                    })
+            })
+            .collect()
+    }
+
+    /// Returns all tags across published documents with post counts, sorted alphabetically.
+    #[must_use]
+    pub fn tags(&self) -> Vec<TagCount> {
+        self.tags_for(&self.published())
+    }
+
+    /// Returns all categories across published documents with post counts, sorted alphabetically.
+    #[must_use]
+    pub fn categories(&self) -> Vec<CategoryCount> {
+        self.categories_for(&self.published())
+    }
+
+    /// Case-insensitive multi-term search across published documents (weighted by title, tags,
+    /// category, description, and body text).
+    #[must_use]
+    pub fn search(&self, query: &str) -> Vec<&ContentDocument> {
+        let terms: Vec<String> = query
+            .split_whitespace()
+            .map(str::to_lowercase)
+            .filter(|t| !t.is_empty())
+            .collect();
+        if terms.is_empty() {
+            return self.published();
+        }
+
+        let mut scored: Vec<(usize, usize, &ContentDocument)> = self
+            .documents
+            .iter()
+            .enumerate()
+            .filter(|(_, doc)| doc.is_published())
+            .filter_map(|(idx, doc)| {
+                let score = score_document(doc, &terms);
+                (score > 0).then_some((score, idx, doc))
+            })
+            .collect();
+
+        // Higher relevance score first; tie-break preserves newest-first collection order.
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        scored.into_iter().map(|(_, _, doc)| doc).collect()
+    }
+
+    /// Paginates published documents (1-indexed page clamped to `1..=page_count`).
+    #[must_use]
+    pub fn paginate(&self, page: usize, per_page: usize) -> ContentPage<&ContentDocument> {
+        paginate_slice(&self.published(), page, per_page)
+    }
+
+    /// Combined filter, search, tag/category facets, and pagination helper (ideal for `/blog`).
+    #[must_use]
+    pub fn browse(&self, query: &BrowseQuery) -> BrowseResult<&ContentDocument> {
+        let base: Vec<&ContentDocument> = if query.include_drafts {
+            self.documents.iter().collect()
+        } else {
+            self.published()
+        };
+
+        let tags = self.tags_for(&base);
+        let categories = self.categories_for(&base);
+
+        let active_tag = query
+            .tag
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|needle| {
+                let needle_slug = slugify(needle);
+                tags.iter()
+                    .find(|t| t.tag.eq_ignore_ascii_case(needle) || t.slug == needle_slug)
+                    .map(|t| t.tag.clone())
+            });
+
+        let active_category = query
+            .category
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|needle| {
+                let needle_slug = slugify(needle);
+                categories
+                    .iter()
+                    .find(|c| c.category.eq_ignore_ascii_case(needle) || c.slug == needle_slug)
+                    .map(|c| c.category.clone())
+            });
+
+        let search_trimmed = query
+            .search
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let search_terms: Vec<String> = search_trimmed
+            .as_deref()
+            .map(|q| {
+                q.split_whitespace()
+                    .map(str::to_lowercase)
+                    .filter(|t| !t.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let mut filtered: Vec<(usize, usize, &ContentDocument)> = base
+            .into_iter()
+            .enumerate()
+            .filter(|(_, doc)| {
+                let tag_ok = active_tag.as_deref().is_none_or(|t| {
+                    doc.frontmatter
+                        .tags
+                        .iter()
+                        .any(|dt| dt.eq_ignore_ascii_case(t))
+                });
+                let cat_ok = active_category.as_deref().is_none_or(|c| {
+                    doc.frontmatter
+                        .category
+                        .as_deref()
+                        .is_some_and(|dc| dc.eq_ignore_ascii_case(c))
+                });
+                tag_ok && cat_ok
+            })
+            .filter_map(|(idx, doc)| {
+                if search_terms.is_empty() {
+                    Some((0, idx, doc))
+                } else {
+                    let score = score_document(doc, &search_terms);
+                    (score > 0).then_some((score, idx, doc))
+                }
+            })
+            .collect();
+
+        if !search_terms.is_empty() {
+            filtered.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        }
+
+        let docs: Vec<&ContentDocument> = filtered.into_iter().map(|(_, _, doc)| doc).collect();
+        let per_page = query.per_page.unwrap_or(DEFAULT_POSTS_PER_PAGE).max(1);
+        let page_result = paginate_slice(&docs, query.page.unwrap_or(1), per_page);
+
+        BrowseResult {
+            items: page_result.items,
+            page: page_result.page,
+            per_page: page_result.per_page,
+            page_count: page_result.page_count,
+            total: page_result.total,
+            active_tag,
+            active_category,
+            search: search_trimmed,
+            tags,
+            categories,
+        }
+    }
+
+    /// Returns the previous (older) and next (newer) published documents surrounding `slug`.
+    #[must_use]
+    pub fn adjacent(&self, slug: &str) -> AdjacentDocuments<'_> {
+        let published = self.published();
+        let key = slug.trim().trim_matches('/');
+        let Some(pos) = published.iter().position(|doc| doc.slug() == key) else {
+            return AdjacentDocuments {
+                previous: None,
+                next: None,
+            };
+        };
+
+        // `published` is ordered newest-first: index 0 is newest, index len-1 is oldest.
+        let next = pos.checked_sub(1).and_then(|i| published.get(i).copied());
+        let previous = published.get(pos + 1).copied();
+        AdjacentDocuments { previous, next }
+    }
+
+    /// Returns up to `limit` published documents related to `slug` by overlapping tags & category.
+    #[must_use]
+    pub fn related(&self, slug: &str, limit: usize) -> Vec<&ContentDocument> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let Some(target) = self.get(slug) else {
+            return Vec::new();
+        };
+        let target_tags: HashSet<String> = target
+            .frontmatter
+            .tags
+            .iter()
+            .map(|t| t.to_ascii_lowercase())
+            .collect();
+        let target_cat = target
+            .frontmatter
+            .category
+            .as_deref()
+            .map(str::to_ascii_lowercase);
+
+        let mut scored: Vec<(usize, usize, &ContentDocument)> = self
+            .documents
+            .iter()
+            .enumerate()
+            .filter(|(_, doc)| doc.is_published() && doc.slug() != target.slug())
+            .map(|(idx, doc)| {
+                let mut overlap = doc
+                    .frontmatter
+                    .tags
+                    .iter()
+                    .filter(|t| target_tags.contains(&t.to_ascii_lowercase()))
+                    .count()
+                    * 2;
+                if let (Some(tc), Some(dc)) = (&target_cat, &doc.frontmatter.category)
+                    && dc.to_ascii_lowercase() == *tc
+                {
+                    overlap += 1;
+                }
+                (overlap, idx, doc)
+            })
+            .filter(|(overlap, _, _)| *overlap > 0)
+            .collect();
+
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        scored
+            .into_iter()
+            .take(limit)
+            .map(|(_, _, doc)| doc)
+            .collect()
+    }
+
+    /// Generates canonical [`SitemapEntry`] records for all published documents, ready to feed
+    /// straight into `laravel-rust-sitemaps`.
+    pub fn sitemap_entries(
+        &self,
+        site_url: &str,
+        base_path: &str,
+    ) -> Result<Vec<SitemapEntry>, ContentError> {
+        let base = validate_site_url(site_url)?;
+        let prefix = normalize_base_path(base_path);
+
+        let mut entries = Vec::new();
+        for doc in self.published() {
+            let loc = join_url(&base, &prefix, doc.slug());
+            let image = doc.frontmatter.cover.as_deref().map(|cover| {
+                if cover.starts_with("http://") || cover.starts_with("https://") {
+                    cover.to_owned()
+                } else {
+                    format!(
+                        "{}/{}",
+                        base.trim_end_matches('/'),
+                        cover.trim_start_matches('/')
+                    )
+                }
+            });
+            entries.push(SitemapEntry {
+                loc,
+                lastmod: doc.last_modified().map(ToOwned::to_owned),
+                changefreq: Some("weekly".to_owned()),
+                priority: Some(0.7),
+                image,
+            });
+        }
+        Ok(entries)
+    }
+
+    fn tags_for(&self, docs: &[&ContentDocument]) -> Vec<TagCount> {
+        let mut counts: BTreeMap<String, (String, usize)> = BTreeMap::new();
+        for doc in docs {
+            for tag in &doc.frontmatter.tags {
+                let key = tag.to_ascii_lowercase();
+                counts
+                    .entry(key)
+                    .and_modify(|(_, count)| *count += 1)
+                    .or_insert_with(|| (tag.clone(), 1));
+            }
+        }
+        counts
+            .into_values()
+            .map(|(tag, count)| TagCount {
+                slug: slugify(&tag),
+                tag,
+                count,
+            })
+            .collect()
+    }
+
+    fn categories_for(&self, docs: &[&ContentDocument]) -> Vec<CategoryCount> {
+        let mut counts: BTreeMap<String, (String, usize)> = BTreeMap::new();
+        for doc in docs {
+            if let Some(category) = &doc.frontmatter.category {
+                let key = category.to_ascii_lowercase();
+                counts
+                    .entry(key)
+                    .and_modify(|(_, count)| *count += 1)
+                    .or_insert_with(|| (category.clone(), 1));
+            }
+        }
+        counts
+            .into_values()
+            .map(|(category, count)| CategoryCount {
+                slug: slugify(&category),
+                category,
+                count,
+            })
+            .collect()
+    }
+}
+
+fn collect_markdown_files(
+    canonical_root: &Path,
+    dir: &Path,
+    out: &mut Vec<PathBuf>,
+) -> Result<(), ContentError> {
+    let entries = fs::read_dir(dir).map_err(|source| ContentError::Io {
+        path: dir.to_path_buf(),
+        source,
+    })?;
+
+    for entry_res in entries {
+        let entry = entry_res.map_err(|source| ContentError::Io {
+            path: dir.to_path_buf(),
+            source,
+        })?;
+        let file_name = entry.file_name();
+        let name_str = file_name.to_string_lossy();
+        if name_str.starts_with('.') {
+            continue;
+        }
+
+        let path = entry.path();
+        let canonical = fs::canonicalize(&path).map_err(|source| ContentError::Io {
+            path: path.clone(),
+            source,
+        })?;
+        if !canonical.starts_with(canonical_root) {
+            return Err(ContentError::PathEscape { path });
+        }
+
+        if canonical.is_dir() {
+            collect_markdown_files(canonical_root, &canonical, out)?;
+        } else if canonical.is_file() && is_markdown_extension(&canonical) {
+            out.push(canonical);
+        }
+    }
+    Ok(())
+}
+
+fn is_markdown_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "md" | "mdx" | "markdown"))
+}
+
+fn paginate_slice<'a>(
+    items: &[&'a ContentDocument],
+    page: usize,
+    per_page: usize,
+) -> ContentPage<&'a ContentDocument> {
+    let per_page = per_page.max(1);
+    let total = items.len();
+    let page_count = total.div_ceil(per_page).max(1);
+    let page = page.clamp(1, page_count);
+    let start = (page - 1) * per_page;
+    let end = (start + per_page).min(total);
+    let slice = if start < total {
+        items[start..end].to_vec()
+    } else {
+        Vec::new()
+    };
+
+    ContentPage {
+        items: slice,
+        page,
+        per_page,
+        page_count,
+        total,
+        has_prev: page > 1,
+        has_next: page < page_count,
+    }
+}
+
+fn score_document(doc: &ContentDocument, terms: &[String]) -> usize {
+    let title = doc.frontmatter.title.to_lowercase();
+    let desc = doc
+        .frontmatter
+        .description
+        .as_deref()
+        .unwrap_or("")
+        .to_lowercase();
+    let category = doc
+        .frontmatter
+        .category
+        .as_deref()
+        .unwrap_or("")
+        .to_lowercase();
+    let tags: Vec<String> = doc
+        .frontmatter
+        .tags
+        .iter()
+        .map(|t| t.to_lowercase())
+        .collect();
+    let body = doc.plain_text.to_lowercase();
+
+    let mut total_score = 0usize;
+    for term in terms {
+        let mut term_score = 0usize;
+        if title.contains(term) {
+            term_score += 10;
+        }
+        if tags.iter().any(|t| t.contains(term)) {
+            term_score += 6;
+        }
+        if category.contains(term) {
+            term_score += 4;
+        }
+        if desc.contains(term) {
+            term_score += 3;
+        }
+        if body.contains(term) {
+            term_score += 1;
+        }
+        if term_score == 0 {
+            // Require every query term to match somewhere in the document.
+            return 0;
+        }
+        total_score += term_score;
+    }
+    total_score
+}
+
+fn humanize_slug(slug: &str) -> String {
+    let leaf = slug.rsplit('/').next().unwrap_or(slug);
+    leaf.split(['-', '_'])
+        .filter(|part| !part.is_empty())
+        .map(|word| {
+            let mut chars = word.chars();
+            match chars.next() {
+                Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+pub(crate) fn validate_site_url(raw: &str) -> Result<String, ContentError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ContentError::InvalidConfig(
+            "site_url must not be empty".to_owned(),
+        ));
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(ContentError::InvalidConfig(
+            "site_url must not contain control characters".to_owned(),
+        ));
+    }
+    let parsed = Url::parse(trimmed).map_err(|err| {
+        ContentError::InvalidConfig(format!("invalid site_url '{trimmed}': {err}"))
+    })?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        return Err(ContentError::InvalidConfig(
+            "site_url must use http:// or https:// with a valid host".to_owned(),
+        ));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(ContentError::InvalidConfig(
+            "site_url must not embed credentials".to_owned(),
+        ));
+    }
+    Ok(parsed.as_str().trim_end_matches('/').to_owned())
+}
+
+pub(crate) fn normalize_base_path(raw: &str) -> String {
+    let trimmed = raw.trim().trim_matches('/');
+    if trimmed.is_empty() {
+        String::new()
+    } else {
+        format!("/{trimmed}")
+    }
+}
+
+pub(crate) fn join_url(site_url: &str, base_path: &str, slug: &str) -> String {
+    let site = site_url.trim_end_matches('/');
+    let clean_slug = slug.trim_matches('/');
+    if base_path.is_empty() {
+        format!("{site}/{clean_slug}")
+    } else {
+        format!("{site}{base_path}/{clean_slug}")
+    }
+}

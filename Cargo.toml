@@ -1,0 +1,30 @@
+[package]
+name = "laravel-rust-content"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.99"
+license = "MIT"
+authors = ["Kitze <kitze@kitze.io>"]
+repository = "https://github.com/kitze/laravel-rust-content"
+readme = "README.md"
+description = "Zero-latency embedded Markdown and YAML frontmatter content engine for Laravel for Rust: GFM rendering, TOC anchors, search/pagination, RSS 2.0 & Atom 1.0 feeds, and sitemap helpers."
+keywords = ["laravel", "markdown", "frontmatter", "rss", "blog"]
+categories = ["web-programming", "text-processing"]
+
+[dependencies]
+hex = "0.4"
+jiff = "0.2"
+laravel-rust = { version = "0.2.0", default-features = false }
+pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+thiserror = "2"
+tracing = "0.1"
+url = "2.5"
+yaml-rust2 = "0.13"
+
+[dev-dependencies]
+roxmltree = "0.21"
+tempfile = "3"
+tokio = { version = "1", features = ["rt", "macros"] }
