@@ -6,7 +6,8 @@ use laravel::http::{Request, Response};
 use laravel::testing::prelude::*;
 use laravel_rust_content::{
     BrowseQuery, ContentCollection, ContentDocument, ContentError, ContentServiceProvider,
-    FeedConfig, RenderOptions, atom_response, rss_response,
+    FeedConfig, MAX_POSTS_PER_PAGE, RenderOptions, atom_response, parse_frontmatter,
+    render_markdown, rss_response, validate_slug,
 };
 use roxmltree::Document as XmlDoc;
 
@@ -392,4 +393,195 @@ async fn serves_rss_and_atom_with_etag_304_and_service_provider(
     assert_eq!(count.text(), "0");
 
     Ok(())
+}
+
+#[test]
+fn browse_query_blocks_client_include_drafts_clamps_per_page_and_honors_collection_flag() {
+    // Fable #1: Untrusted HTTP/JSON deserialization must never enable include_drafts.
+    let deserialized: BrowseQuery =
+        serde_json::from_str(r#"{"includeDrafts":true,"perPage":999999}"#).unwrap();
+    assert!(!deserialized.include_drafts);
+
+    let collection = sample_collection();
+    let res = collection.browse(&deserialized);
+    assert_eq!(res.per_page, MAX_POSTS_PER_PAGE);
+    assert_eq!(res.total, 2);
+    assert!(res.items.iter().all(|d| d.is_published()));
+
+    // Server-side `with_include_drafts(true)` (wired from CONTENT_INCLUDE_DRAFTS) includes drafts.
+    let preview = sample_collection().with_include_drafts(true);
+    assert!(preview.include_drafts());
+    assert_eq!(preview.browse(&BrowseQuery::default()).total, 4);
+}
+
+#[test]
+fn yaml_frontmatter_rejects_aliases_deep_block_nesting_and_percent_encoded_slugs() {
+    // Billion-laughs YAML alias bomb must be rejected immediately.
+    let mut bomb = String::from("title: Bomb\na0: &a0 [x]\n");
+    for i in 1..=30 {
+        bomb.push_str(&format!("a{i}: &a{i} [*a{}, *a{}]\n", i - 1, i - 1));
+    }
+    assert!(matches!(
+        parse_frontmatter("bomb.md", &bomb, None, true),
+        Err(ContentError::InvalidFrontmatter { .. })
+    ));
+
+    // Deep block-style sequence nesting must return Err instead of overflowing the stack.
+    let deep = format!("title: Deep\npayload:\n  {}x\n", "- ".repeat(2_000));
+    assert!(matches!(
+        parse_frontmatter("deep.md", &deep, None, true),
+        Err(ContentError::InvalidFrontmatter { .. })
+    ));
+
+    // Percent-encoded traversal slugs must be rejected.
+    assert!(validate_slug("a.md", "%2e%2e/admin").is_err());
+    assert!(validate_slug("a.md", "foo%2fbar").is_err());
+}
+
+#[test]
+fn markdown_preserves_footnote_numbering_across_headings_and_dedups_colliding_heading_ids() {
+    // Footnote numbering must not reset across headings or code blocks.
+    let md = "See [^b] and [^a].\n\n## Notes\n\n```rust\nlet x = 1;\n```\n\n[^a]: Alpha\n[^b]: Beta\n";
+    let rendered = render_markdown(md, &RenderOptions::default());
+    assert!(
+        rendered.html.contains(r##"<a href="#b">1</a>"##),
+        "expected [^b] reference to be numbered 1:\n{}",
+        rendered.html
+    );
+    assert!(
+        rendered.html.contains(r##"<a href="#a">2</a>"##),
+        "expected [^a] reference to be numbered 2:\n{}",
+        rendered.html
+    );
+    assert!(
+        rendered.html.contains(r#"id="b""#) && rendered.html.contains(r#"id="a""#),
+        "expected footnote definitions:\n{}",
+        rendered.html
+    );
+
+    // Colliding heading IDs (`# A`, `# A`, `# A-2`) must stay strictly unique.
+    let dup_headings = render_markdown("# A\n\n# A\n\n# A-2\n", &RenderOptions::default());
+    let ids: Vec<&str> = dup_headings.toc.iter().map(|h| h.id.as_str()).collect();
+    assert_eq!(ids, vec!["a", "a-2", "a-2-2"]);
+}
+
+#[test]
+fn sorts_and_filters_rfc3339_offsets_rebuilds_deserialized_search_and_validates_feeds_and_urls() {
+    let collection = ContentCollection::from_embedded(&[
+        (
+            "older-plus-offset.md",
+            "---\ntitle: Older Offset\ndate: 2025-01-01T00:30:00+02:00\n---\nBody A",
+        ),
+        (
+            "newer-utc.md",
+            "---\ntitle: Newer UTC\ndate: 2024-12-31T23:00:00Z\n---\nBody B",
+        ),
+        (
+            "future-minus-offset.md",
+            "---\ntitle: Future Offset\ndate: 2024-12-31T23:30:00-02:00\n---\nBody C",
+        ),
+        (
+            "human-date.md",
+            "---\ntitle: Human Date\ndate: April 8, 2025\n---\nBody D",
+        ),
+    ])
+    .unwrap();
+
+    // 2024-12-31T23:30:00-02:00 (2025-01-01T01:30Z) > 2024-12-31T23:00:00Z > 2025-01-01T00:30:00+02:00 (2024-12-31T22:30Z).
+    let published = collection.published();
+    let slugs: Vec<&str> = published.iter().map(|d| d.slug()).collect();
+    let pos_future = slugs
+        .iter()
+        .position(|&s| s == "future-minus-offset")
+        .unwrap();
+    let pos_newer = slugs.iter().position(|&s| s == "newer-utc").unwrap();
+    let pos_older = slugs
+        .iter()
+        .position(|&s| s == "older-plus-offset")
+        .unwrap();
+    assert!(pos_future < pos_newer && pos_newer < pos_older);
+
+    // Cutoff at 2025-01-01T00:00:00Z excludes future-minus-offset (2025-01-01T01:30:00Z).
+    let as_of = collection.published_as_of("2025-01-01T00:00:00Z");
+    assert!(as_of.iter().any(|d| d.slug() == "newer-utc"));
+    assert!(as_of.iter().any(|d| d.slug() == "older-plus-offset"));
+    assert!(!as_of.iter().any(|d| d.slug() == "future-minus-offset"));
+
+    // Date-only cutoff covers the full UTC calendar day.
+    let same_day = collection.published_as_of("2024-12-31");
+    assert!(same_day.iter().any(|d| d.slug() == "newer-utc"));
+
+    // Unparseable date omitted from sitemap lastmod; query/fragment in site_url rejected.
+    let entries = collection
+        .sitemap_entries("https://example.com", "/blog")
+        .unwrap();
+    let human = entries
+        .iter()
+        .find(|e| e.loc.ends_with("/human-date"))
+        .unwrap();
+    assert_eq!(human.lastmod, None);
+    assert!(
+        collection
+            .sitemap_entries("https://example.com/?tenant=1", "/blog")
+            .is_err()
+    );
+
+    // Deserialized ContentDocument still works with body search!
+    let original = ContentDocument::parse("hello.md", "# Hello\n\nquasarneedle").unwrap();
+    let json = serde_json::to_string(&original).unwrap();
+    let restored: ContentDocument = serde_json::from_str(&json).unwrap();
+    let restored_col = ContentCollection::from_documents(vec![restored]).unwrap();
+    assert_eq!(restored_col.search("quasarneedle").len(), 1);
+
+    // RSS uses dc:creator for display names and <author> for emails; Atom emits fallback feed author.
+    let feed_col = ContentCollection::from_embedded(&[
+        (
+            "display.md",
+            "---\ntitle: Display Author\nauthor: Alice Example\n---\nHello",
+        ),
+        (
+            "email.md",
+            "---\ntitle: Email Author\nauthor: bob@example.com (Bob)\n---\nHello",
+        ),
+        ("anon.md", "---\ntitle: No Author\n---\nHello"),
+    ])
+    .unwrap();
+    let cfg = FeedConfig::new(
+        "Acme Blog",
+        "https://example.com",
+        "/blog",
+        "https://example.com/rss.xml?v=1",
+        "News",
+    );
+    let rss = feed_col.to_rss(&cfg).unwrap();
+    XmlDoc::parse(&rss).expect("valid RSS XML");
+    assert!(rss.contains("<dc:creator>Alice Example</dc:creator>"));
+    assert!(rss.contains("<author>bob@example.com (Bob)</author>"));
+
+    let atom = feed_col.to_atom(&cfg).unwrap();
+    XmlDoc::parse(&atom).expect("valid Atom XML");
+    assert!(atom.contains("<author>\n    <name>Acme Blog</name>\n  </author>"));
+}
+
+#[cfg(unix)]
+#[test]
+fn handles_symlink_cycles_in_root_symlinks_and_dangling_symlinks_safely() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("hello.md"), "---\ntitle: Hello\n---\nHi").unwrap();
+    // In-root symlink cycle (`loop -> .`)
+    symlink(dir.path(), dir.path().join("loop")).unwrap();
+    // In-root duplicate symlink to the same markdown file
+    symlink(dir.path().join("hello.md"), dir.path().join("alias.md")).unwrap();
+    // Dangling symlink
+    symlink(
+        dir.path().join("does-not-exist.md"),
+        dir.path().join("broken.md"),
+    )
+    .unwrap();
+
+    let loaded = ContentCollection::from_dir(dir.path()).expect("safe dir load");
+    assert_eq!(loaded.len(), 1);
+    assert!(loaded.get_published("hello").is_some());
 }

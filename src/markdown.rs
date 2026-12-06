@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::HashSet;
 use std::fmt::Write as _;
 
 use pulldown_cmark::{CodeBlockKind, CowStr, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
@@ -54,14 +54,14 @@ pub fn render_markdown(markdown: &str, options: &RenderOptions) -> RenderedMarkd
     let raw_events: Vec<Event<'_>> = Parser::new_ext(markdown, cmark_opts).collect();
 
     let mut toc = Vec::new();
-    let mut used_ids: HashMap<String, usize> = HashMap::new();
+    let mut used_ids: HashSet<String> = HashSet::new();
     let mut plain_text = String::with_capacity(markdown.len() / 2);
     let mut first_paragraph = String::new();
     let mut capturing_first_paragraph = false;
     let mut first_paragraph_done = false;
     let mut first_h1: Option<String> = None;
 
-    let mut html_out = String::with_capacity(markdown.len() + markdown.len() / 2);
+    let mut final_events: Vec<Event<'_>> = Vec::with_capacity(raw_events.len());
     let mut idx = 0usize;
 
     while idx < raw_events.len() {
@@ -113,12 +113,10 @@ pub fn render_markdown(markdown: &str, options: &RenderOptions) -> RenderedMarkd
 
                 push_plain_segment(&mut plain_text, &trimmed_text);
 
-                // Emit opening `<hN id="..." ...>` tag directly.
-                let _ = write!(
-                    html_out,
-                    "<h{depth} id=\"{}\"",
-                    escape_html_attr(&unique_id)
-                );
+                // Emit opening `<hN id="..." ...>` into the unified event stream so a single
+                // `push_html` invocation preserves footnote numbering across the entire document.
+                let mut open_tag = String::with_capacity(64);
+                let _ = write!(open_tag, "<h{depth} id=\"{}\"", escape_html_attr(&unique_id));
                 if !classes.is_empty() {
                     let safe_classes: Vec<String> = classes
                         .iter()
@@ -127,7 +125,7 @@ pub fn render_markdown(markdown: &str, options: &RenderOptions) -> RenderedMarkd
                         .collect();
                     if !safe_classes.is_empty() {
                         let _ = write!(
-                            html_out,
+                            open_tag,
                             " class=\"{}\"",
                             escape_html_attr(&safe_classes.join(" "))
                         );
@@ -139,24 +137,25 @@ pub fn render_markdown(markdown: &str, options: &RenderOptions) -> RenderedMarkd
                         if !safe_name.is_empty() && safe_name != "id" && safe_name != "class" {
                             if let Some(v) = val {
                                 let _ =
-                                    write!(html_out, " {safe_name}=\"{}\"", escape_html_attr(v));
+                                    write!(open_tag, " {safe_name}=\"{}\"", escape_html_attr(v));
                             } else {
-                                let _ = write!(html_out, " {safe_name}");
+                                let _ = write!(open_tag, " {safe_name}");
                             }
                         }
                     }
                 }
-                html_out.push('>');
+                open_tag.push('>');
+                final_events.push(Event::Html(CowStr::Boxed(open_tag.into_boxed_str())));
 
-                // Render inner heading events (bold, inline code, links, etc.).
                 let inner_slice = if end_idx < raw_events.len() {
                     &raw_events[idx + 1..end_idx]
                 } else {
                     &raw_events[idx + 1..]
                 };
-                let sanitized = sanitize_events(inner_slice, options);
-                pulldown_cmark::html::push_html(&mut html_out, sanitized.into_iter());
-                let _ = writeln!(html_out, "</h{depth}>");
+                final_events.extend(sanitize_events(inner_slice, options));
+                final_events.push(Event::Html(CowStr::Boxed(
+                    format!("</h{depth}>\n").into_boxed_str(),
+                )));
 
                 idx = (end_idx + 1).min(raw_events.len());
             }
@@ -181,25 +180,23 @@ pub fn render_markdown(markdown: &str, options: &RenderOptions) -> RenderedMarkd
                     CodeBlockKind::Indented => None,
                 };
 
-                if let Some(lang) = lang {
-                    let _ = writeln!(
-                        html_out,
-                        "<pre><code class=\"language-{}\">{}</code></pre>",
+                let code_html = if let Some(lang) = lang {
+                    format!(
+                        "<pre><code class=\"language-{}\">{}</code></pre>\n",
                         escape_html_attr(&lang),
                         escape_html_text(&code_body)
-                    );
+                    )
                 } else {
-                    let _ = writeln!(
-                        html_out,
-                        "<pre><code>{}</code></pre>",
+                    format!(
+                        "<pre><code>{}</code></pre>\n",
                         escape_html_text(&code_body)
-                    );
-                }
+                    )
+                };
+                final_events.push(Event::Html(CowStr::Boxed(code_html.into_boxed_str())));
 
                 idx = (end_idx + 1).min(raw_events.len());
             }
             _ => {
-                // Collect a contiguous non-heading, non-codeblock run to pass to pulldown_cmark::html.
                 let start = idx;
                 while idx < raw_events.len()
                     && !matches!(
@@ -256,11 +253,13 @@ pub fn render_markdown(markdown: &str, options: &RenderOptions) -> RenderedMarkd
                     idx += 1;
                 }
 
-                let sanitized = sanitize_events(&raw_events[start..idx], options);
-                pulldown_cmark::html::push_html(&mut html_out, sanitized.into_iter());
+                final_events.extend(sanitize_events(&raw_events[start..idx], options));
             }
         }
     }
+
+    let mut html_out = String::with_capacity(markdown.len() + markdown.len() / 2);
+    pulldown_cmark::html::push_html(&mut html_out, final_events.into_iter());
 
     let word_count = count_words(&plain_text);
     let wpm = options.words_per_minute.max(1);
@@ -366,6 +365,15 @@ fn extract_before_excerpt_marker(markdown: &str) -> Option<&str> {
     None
 }
 
+pub(crate) fn extract_plain_text(markdown: &str) -> String {
+    let opts = Options::ENABLE_TABLES
+        | Options::ENABLE_FOOTNOTES
+        | Options::ENABLE_STRIKETHROUGH
+        | Options::ENABLE_TASKLISTS
+        | Options::ENABLE_HEADING_ATTRIBUTES;
+    strip_markdown_to_plain_text(markdown, opts).trim().to_owned()
+}
+
 fn strip_markdown_to_plain_text(markdown: &str, opts: Options) -> String {
     let mut out = String::new();
     for event in Parser::new_ext(markdown, opts) {
@@ -451,13 +459,17 @@ fn heading_level_to_u8(level: HeadingLevel) -> u8 {
     }
 }
 
-fn deduplicate_id(base: &str, used: &mut HashMap<String, usize>) -> String {
-    let count = used.entry(base.to_owned()).or_insert(0);
-    *count += 1;
-    if *count == 1 {
-        base.to_owned()
-    } else {
-        format!("{base}-{}", *count)
+fn deduplicate_id(base: &str, used: &mut HashSet<String>) -> String {
+    if used.insert(base.to_owned()) {
+        return base.to_owned();
+    }
+    let mut suffix = 2usize;
+    loop {
+        let candidate = format!("{base}-{suffix}");
+        if used.insert(candidate.clone()) {
+            return candidate;
+        }
+        suffix += 1;
     }
 }
 

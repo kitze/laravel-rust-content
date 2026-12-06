@@ -31,7 +31,7 @@ pub use crate::collection::{
 };
 pub use crate::config::{
     ContentConfig, DEFAULT_EXCERPT_MAX_CHARS, DEFAULT_FEED_CACHE_TTL_SECS, DEFAULT_POSTS_PER_PAGE,
-    DEFAULT_WORDS_PER_MINUTE, RenderOptions,
+    DEFAULT_WORDS_PER_MINUTE, MAX_POSTS_PER_PAGE, RenderOptions,
 };
 pub use crate::error::ContentError;
 pub use crate::feed::{
@@ -57,15 +57,15 @@ impl ServiceProvider for ContentServiceProvider {
             let cfg = app.config().section::<ContentConfig>().clone();
             if let Some(dir) = cfg.normalized_dir() {
                 let collection =
-                    ContentCollection::from_dir_with_options(dir, &cfg.render_options()).map_err(
-                        |err| {
+                    ContentCollection::from_dir_with_options(dir, &cfg.render_options())
+                        .map(|c| c.with_include_drafts(cfg.include_drafts))
+                        .map_err(|err| {
                             tracing::error!(dir, error = %err, "Failed to load CONTENT_DIR");
                             laravel::Error::from(err)
-                        },
-                    )?;
+                        })?;
                 Ok(collection)
             } else {
-                Ok(ContentCollection::empty())
+                Ok(ContentCollection::empty().with_include_drafts(cfg.include_drafts))
             }
         });
     }

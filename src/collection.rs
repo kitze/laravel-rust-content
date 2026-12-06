@@ -6,13 +6,19 @@ use laravel::head::{Head, OgImage, OgType};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use crate::config::{DEFAULT_POSTS_PER_PAGE, RenderOptions};
+use crate::config::{DEFAULT_POSTS_PER_PAGE, MAX_POSTS_PER_PAGE, RenderOptions};
 use crate::error::ContentError;
+use crate::feed::{format_sitemap_lastmod, parse_content_timestamp, parse_cutoff_timestamp};
 use crate::frontmatter::{
     Frontmatter, derive_slug_from_source, parse_frontmatter, slugify, split_frontmatter,
     validate_slug,
 };
-use crate::markdown::{Heading, render_markdown};
+use crate::markdown::{Heading, extract_plain_text, render_markdown};
+
+const MAX_DIR_DEPTH: usize = 64;
+const MAX_SEARCH_QUERY_BYTES: usize = 512;
+const MAX_SEARCH_TERMS: usize = 16;
+const MAX_SEARCH_TERM_BYTES: usize = 64;
 
 /// A fully parsed and compiled Markdown content document (blog post, changelog entry, doc page).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -242,7 +248,8 @@ pub struct BrowseQuery {
     pub tag: Option<String>,
     pub category: Option<String>,
     pub search: Option<String>,
-    #[serde(default)]
+    /// Server-side only flag (never deserialized from untrusted HTTP query strings).
+    #[serde(skip_deserializing)]
     pub include_drafts: bool,
 }
 
@@ -277,6 +284,42 @@ pub struct SitemapEntry {
     pub image: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+struct SearchIndexEntry {
+    title: String,
+    description: String,
+    category: String,
+    tags: Vec<String>,
+    body: String,
+}
+
+impl SearchIndexEntry {
+    fn from_doc(doc: &ContentDocument) -> Self {
+        Self {
+            title: doc.frontmatter.title.to_lowercase(),
+            description: doc
+                .frontmatter
+                .description
+                .as_deref()
+                .unwrap_or("")
+                .to_lowercase(),
+            category: doc
+                .frontmatter
+                .category
+                .as_deref()
+                .unwrap_or("")
+                .to_lowercase(),
+            tags: doc
+                .frontmatter
+                .tags
+                .iter()
+                .map(|t| t.to_lowercase())
+                .collect(),
+            body: doc.plain_text.to_lowercase(),
+        }
+    }
+}
+
 /// Zero-latency in-memory collection of parsed Markdown + YAML frontmatter documents.
 ///
 /// Load at startup from compile-time `include_str!` slices via [`Self::from_embedded`] or from a
@@ -284,10 +327,14 @@ pub struct SitemapEntry {
 /// singleton (`Arc<ContentCollection>`).
 #[derive(Debug, Clone, Default)]
 pub struct ContentCollection {
-    /// Sorted newest-first (by `date` descending, then `slug` ascending).
+    /// Sorted newest-first (by parsed `date` descending, then `slug` ascending).
     documents: Vec<ContentDocument>,
+    /// Pre-lowercased search index aligned 1:1 with `documents`.
+    search_index: Vec<SearchIndexEntry>,
     /// Fast `O(1)` lookup by canonical slug.
     by_slug: HashMap<String, usize>,
+    /// Whether `browse()` includes draft documents by default (wired from `CONTENT_INCLUDE_DRAFTS`).
+    include_drafts: bool,
 }
 
 impl ContentCollection {
@@ -334,8 +381,17 @@ impl ContentCollection {
         })?;
 
         let mut files = Vec::new();
-        collect_markdown_files(&canonical_root, &canonical_root, &mut files)?;
+        let mut visited_dirs = HashSet::new();
+        visited_dirs.insert(canonical_root.clone());
+        collect_markdown_files(
+            &canonical_root,
+            &canonical_root,
+            0,
+            &mut visited_dirs,
+            &mut files,
+        )?;
         files.sort();
+        files.dedup();
 
         let mut docs = Vec::with_capacity(files.len());
         for full_path in files {
@@ -359,12 +415,25 @@ impl ContentCollection {
 
     /// Builds an indexed, deterministically sorted collection from pre-parsed documents.
     pub fn from_documents(mut documents: Vec<ContentDocument>) -> Result<Self, ContentError> {
-        // Sort newest date first; undated docs come last; ties break by slug ascending.
+        // Repopulate `plain_text` for deserialized `ContentDocument` values so body search works.
+        for doc in &mut documents {
+            if doc.plain_text.is_empty() && !doc.markdown.is_empty() {
+                doc.plain_text = extract_plain_text(&doc.markdown);
+            }
+        }
+
+        // Sort newest parsed date first; undated docs come last; ties break by slug ascending.
         documents.sort_by(|a, b| {
             let date_a = a.frontmatter.date.as_deref();
             let date_b = b.frontmatter.date.as_deref();
             match (date_b, date_a) {
-                (Some(db), Some(da)) => db.cmp(da).then_with(|| a.slug().cmp(b.slug())),
+                (Some(db), Some(da)) => {
+                    let ord = match (parse_content_timestamp(db), parse_content_timestamp(da)) {
+                        (Some(tb), Some(ta)) => tb.cmp(&ta),
+                        _ => db.cmp(da),
+                    };
+                    ord.then_with(|| a.slug().cmp(b.slug()))
+                }
                 (Some(_), None) => std::cmp::Ordering::Greater,
                 (None, Some(_)) => std::cmp::Ordering::Less,
                 (None, None) => a.slug().cmp(b.slug()),
@@ -372,15 +441,35 @@ impl ContentCollection {
         });
 
         let mut by_slug = HashMap::with_capacity(documents.len());
+        let mut search_index = Vec::with_capacity(documents.len());
         for (idx, doc) in documents.iter().enumerate() {
             if by_slug.insert(doc.slug().to_owned(), idx).is_some() {
                 return Err(ContentError::DuplicateSlug {
                     slug: doc.slug().to_owned(),
                 });
             }
+            search_index.push(SearchIndexEntry::from_doc(doc));
         }
 
-        Ok(Self { documents, by_slug })
+        Ok(Self {
+            documents,
+            search_index,
+            by_slug,
+            include_drafts: false,
+        })
+    }
+
+    /// Configures whether [`Self::browse`] includes drafts by default (used by `CONTENT_INCLUDE_DRAFTS`).
+    #[must_use]
+    pub fn with_include_drafts(mut self, include: bool) -> Self {
+        self.include_drafts = include;
+        self
+    }
+
+    /// Returns whether this collection includes drafts by default in [`Self::browse`].
+    #[must_use]
+    pub fn include_drafts(&self) -> bool {
+        self.include_drafts
     }
 
     /// Total number of documents in the collection (including drafts).
@@ -410,18 +499,21 @@ impl ContentCollection {
             .collect()
     }
 
-    /// Published documents whose `date` (if present) is on or before `as_of_iso` (e.g. `"2026-12-04"`).
+    /// Published documents whose `date` (if present) is on or before `as_of_iso` (e.g. `"2026-12-04"`
+    /// or `"2026-12-04T12:00:00Z"`).
     #[must_use]
     pub fn published_as_of(&self, as_of_iso: &str) -> Vec<&ContentDocument> {
+        let cutoff_ts = parse_cutoff_timestamp(as_of_iso);
         self.documents
             .iter()
             .filter(|doc| {
                 doc.is_published()
-                    && doc
-                        .frontmatter
-                        .date
-                        .as_deref()
-                        .is_none_or(|d| d <= as_of_iso)
+                    && doc.frontmatter.date.as_deref().is_none_or(|d| {
+                        match (parse_content_timestamp(d), cutoff_ts) {
+                            (Some(doc_ts), Some(cutoff)) => doc_ts <= cutoff,
+                            _ => d <= as_of_iso,
+                        }
+                    })
             })
             .collect()
     }
@@ -504,11 +596,7 @@ impl ContentCollection {
     /// category, description, and body text).
     #[must_use]
     pub fn search(&self, query: &str) -> Vec<&ContentDocument> {
-        let terms: Vec<String> = query
-            .split_whitespace()
-            .map(str::to_lowercase)
-            .filter(|t| !t.is_empty())
-            .collect();
+        let terms = normalize_search_terms(query);
         if terms.is_empty() {
             return self.published();
         }
@@ -519,7 +607,7 @@ impl ContentCollection {
             .enumerate()
             .filter(|(_, doc)| doc.is_published())
             .filter_map(|(idx, doc)| {
-                let score = score_document(doc, &terms);
+                let score = score_indexed_document(&self.search_index[idx], &terms);
                 (score > 0).then_some((score, idx, doc))
             })
             .collect();
@@ -538,14 +626,21 @@ impl ContentCollection {
     /// Combined filter, search, tag/category facets, and pagination helper (ideal for `/blog`).
     #[must_use]
     pub fn browse(&self, query: &BrowseQuery) -> BrowseResult<&ContentDocument> {
-        let base: Vec<&ContentDocument> = if query.include_drafts {
-            self.documents.iter().collect()
+        let include_drafts = query.include_drafts || self.include_drafts;
+        let base_indexed: Vec<(usize, &ContentDocument)> = if include_drafts {
+            self.documents.iter().enumerate().collect()
         } else {
-            self.published()
+            self.documents
+                .iter()
+                .enumerate()
+                .filter(|(_, doc)| doc.is_published())
+                .collect()
         };
+        let base_docs: Vec<&ContentDocument> =
+            base_indexed.iter().map(|&(_, doc)| doc).collect();
 
-        let tags = self.tags_for(&base);
-        let categories = self.categories_for(&base);
+        let tags = self.tags_for(&base_docs);
+        let categories = self.categories_for(&base_docs);
 
         let active_tag = query
             .tag
@@ -578,19 +673,13 @@ impl ContentCollection {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned);
-        let search_terms: Vec<String> = search_trimmed
+        let search_terms = search_trimmed
             .as_deref()
-            .map(|q| {
-                q.split_whitespace()
-                    .map(str::to_lowercase)
-                    .filter(|t| !t.is_empty())
-                    .collect()
-            })
+            .map(normalize_search_terms)
             .unwrap_or_default();
 
-        let mut filtered: Vec<(usize, usize, &ContentDocument)> = base
+        let mut filtered: Vec<(usize, usize, &ContentDocument)> = base_indexed
             .into_iter()
-            .enumerate()
             .filter(|(_, doc)| {
                 let tag_ok = active_tag.as_deref().is_none_or(|t| {
                     doc.frontmatter
@@ -606,12 +695,12 @@ impl ContentCollection {
                 });
                 tag_ok && cat_ok
             })
-            .filter_map(|(idx, doc)| {
+            .filter_map(|(doc_idx, doc)| {
                 if search_terms.is_empty() {
-                    Some((0, idx, doc))
+                    Some((0, doc_idx, doc))
                 } else {
-                    let score = score_document(doc, &search_terms);
-                    (score > 0).then_some((score, idx, doc))
+                    let score = score_indexed_document(&self.search_index[doc_idx], &search_terms);
+                    (score > 0).then_some((score, doc_idx, doc))
                 }
             })
             .collect();
@@ -621,7 +710,10 @@ impl ContentCollection {
         }
 
         let docs: Vec<&ContentDocument> = filtered.into_iter().map(|(_, _, doc)| doc).collect();
-        let per_page = query.per_page.unwrap_or(DEFAULT_POSTS_PER_PAGE).max(1);
+        let per_page = query
+            .per_page
+            .unwrap_or(DEFAULT_POSTS_PER_PAGE)
+            .clamp(1, MAX_POSTS_PER_PAGE);
         let page_result = paginate_slice(&docs, query.page.unwrap_or(1), per_page);
 
         BrowseResult {
@@ -734,7 +826,7 @@ impl ContentCollection {
             });
             entries.push(SitemapEntry {
                 loc,
-                lastmod: doc.last_modified().map(ToOwned::to_owned),
+                lastmod: doc.last_modified().and_then(format_sitemap_lastmod),
                 changefreq: Some("weekly".to_owned()),
                 priority: Some(0.7),
                 image,
@@ -789,8 +881,15 @@ impl ContentCollection {
 fn collect_markdown_files(
     canonical_root: &Path,
     dir: &Path,
+    depth: usize,
+    visited_dirs: &mut HashSet<PathBuf>,
     out: &mut Vec<PathBuf>,
 ) -> Result<(), ContentError> {
+    if depth >= MAX_DIR_DEPTH {
+        tracing::warn!(dir = %dir.display(), "Skipping content directory exceeding max depth");
+        return Ok(());
+    }
+
     let entries = fs::read_dir(dir).map_err(|source| ContentError::Io {
         path: dir.to_path_buf(),
         source,
@@ -808,16 +907,31 @@ fn collect_markdown_files(
         }
 
         let path = entry.path();
-        let canonical = fs::canonicalize(&path).map_err(|source| ContentError::Io {
-            path: path.clone(),
-            source,
-        })?;
+        let canonical = match fs::canonicalize(&path) {
+            Ok(p) => p,
+            Err(source)
+                if source.kind() == std::io::ErrorKind::NotFound
+                    && fs::symlink_metadata(&path)
+                        .is_ok_and(|meta| meta.file_type().is_symlink()) =>
+            {
+                tracing::warn!(path = %path.display(), "Skipping dangling symlink in content dir");
+                continue;
+            }
+            Err(source) => {
+                return Err(ContentError::Io {
+                    path: path.clone(),
+                    source,
+                });
+            }
+        };
         if !canonical.starts_with(canonical_root) {
             return Err(ContentError::PathEscape { path });
         }
 
         if canonical.is_dir() {
-            collect_markdown_files(canonical_root, &canonical, out)?;
+            if visited_dirs.insert(canonical.clone()) {
+                collect_markdown_files(canonical_root, &canonical, depth + 1, visited_dirs, out)?;
+            }
         } else if canonical.is_file() && is_markdown_extension(&canonical) {
             out.push(canonical);
         }
@@ -836,7 +950,7 @@ fn paginate_slice<'a>(
     page: usize,
     per_page: usize,
 ) -> ContentPage<&'a ContentDocument> {
-    let per_page = per_page.max(1);
+    let per_page = per_page.clamp(1, MAX_POSTS_PER_PAGE);
     let total = items.len();
     let page_count = total.div_ceil(per_page).max(1);
     let page = page.clamp(1, page_count);
@@ -859,44 +973,51 @@ fn paginate_slice<'a>(
     }
 }
 
-fn score_document(doc: &ContentDocument, terms: &[String]) -> usize {
-    let title = doc.frontmatter.title.to_lowercase();
-    let desc = doc
-        .frontmatter
-        .description
-        .as_deref()
-        .unwrap_or("")
-        .to_lowercase();
-    let category = doc
-        .frontmatter
-        .category
-        .as_deref()
-        .unwrap_or("")
-        .to_lowercase();
-    let tags: Vec<String> = doc
-        .frontmatter
-        .tags
-        .iter()
-        .map(|t| t.to_lowercase())
-        .collect();
-    let body = doc.plain_text.to_lowercase();
+fn truncate_str_bytes(input: &str, max_bytes: usize) -> &str {
+    if input.len() <= max_bytes {
+        return input;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !input.is_char_boundary(end) {
+        end -= 1;
+    }
+    &input[..end]
+}
 
+fn normalize_search_terms(query: &str) -> Vec<String> {
+    let bounded = truncate_str_bytes(query.trim(), MAX_SEARCH_QUERY_BYTES);
+    let mut terms = Vec::new();
+    let mut seen = HashSet::new();
+    for raw in bounded.split_whitespace() {
+        let truncated = truncate_str_bytes(raw, MAX_SEARCH_TERM_BYTES);
+        let lower = truncated.to_lowercase();
+        if !lower.is_empty() && seen.insert(lower.clone()) {
+            terms.push(lower);
+            if terms.len() >= MAX_SEARCH_TERMS {
+                break;
+            }
+        }
+    }
+    terms
+}
+
+fn score_indexed_document(entry: &SearchIndexEntry, terms: &[String]) -> usize {
     let mut total_score = 0usize;
     for term in terms {
         let mut term_score = 0usize;
-        if title.contains(term) {
+        if entry.title.contains(term) {
             term_score += 10;
         }
-        if tags.iter().any(|t| t.contains(term)) {
+        if entry.tags.iter().any(|t| t.contains(term)) {
             term_score += 6;
         }
-        if category.contains(term) {
+        if entry.category.contains(term) {
             term_score += 4;
         }
-        if desc.contains(term) {
+        if entry.description.contains(term) {
             term_score += 3;
         }
-        if body.contains(term) {
+        if entry.body.contains(term) {
             term_score += 1;
         }
         if term_score == 0 {
@@ -924,31 +1045,51 @@ fn humanize_slug(slug: &str) -> String {
 }
 
 pub(crate) fn validate_site_url(raw: &str) -> Result<String, ContentError> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    let parsed = parse_http_url("site_url", raw)?;
+    if parsed.query().is_some() || parsed.fragment().is_some() {
         return Err(ContentError::InvalidConfig(
-            "site_url must not be empty".to_owned(),
-        ));
-    }
-    if trimmed.chars().any(char::is_control) {
-        return Err(ContentError::InvalidConfig(
-            "site_url must not contain control characters".to_owned(),
-        ));
-    }
-    let parsed = Url::parse(trimmed).map_err(|err| {
-        ContentError::InvalidConfig(format!("invalid site_url '{trimmed}': {err}"))
-    })?;
-    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
-        return Err(ContentError::InvalidConfig(
-            "site_url must use http:// or https:// with a valid host".to_owned(),
-        ));
-    }
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err(ContentError::InvalidConfig(
-            "site_url must not embed credentials".to_owned(),
+            "site_url must not contain query parameters or fragments".to_owned(),
         ));
     }
     Ok(parsed.as_str().trim_end_matches('/').to_owned())
+}
+
+pub(crate) fn validate_feed_url(raw: &str) -> Result<String, ContentError> {
+    let parsed = parse_http_url("feed_url", raw)?;
+    if parsed.fragment().is_some() {
+        return Err(ContentError::InvalidConfig(
+            "feed_url must not contain fragments".to_owned(),
+        ));
+    }
+    Ok(parsed.as_str().to_owned())
+}
+
+fn parse_http_url(label: &str, raw: &str) -> Result<Url, ContentError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ContentError::InvalidConfig(format!(
+            "{label} must not be empty"
+        )));
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(ContentError::InvalidConfig(format!(
+            "{label} must not contain control characters"
+        )));
+    }
+    let parsed = Url::parse(trimmed).map_err(|err| {
+        ContentError::InvalidConfig(format!("invalid {label} '{trimmed}': {err}"))
+    })?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        return Err(ContentError::InvalidConfig(format!(
+            "{label} must use http:// or https:// with a valid host"
+        )));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(ContentError::InvalidConfig(format!(
+            "{label} must not embed credentials"
+        )));
+    }
+    Ok(parsed)
 }
 
 pub(crate) fn normalize_base_path(raw: &str) -> String {

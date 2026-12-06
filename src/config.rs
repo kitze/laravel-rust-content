@@ -4,6 +4,7 @@ pub const DEFAULT_WORDS_PER_MINUTE: usize = 220;
 pub const DEFAULT_EXCERPT_MAX_CHARS: usize = 180;
 pub const DEFAULT_FEED_CACHE_TTL_SECS: u64 = 900;
 pub const DEFAULT_POSTS_PER_PAGE: usize = 12;
+pub const MAX_POSTS_PER_PAGE: usize = 100;
 
 /// Configuration for `laravel-rust-content`, discovered automatically by
 /// [`crate::ContentServiceProvider`].

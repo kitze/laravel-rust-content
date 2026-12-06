@@ -8,7 +8,8 @@ use laravel::http::{Method, Request, Response, StatusCode, header};
 use sha2::{Digest, Sha256};
 
 use crate::collection::{
-    ContentCollection, ContentDocument, join_url, normalize_base_path, validate_site_url,
+    ContentCollection, ContentDocument, join_url, normalize_base_path, validate_feed_url,
+    validate_site_url,
 };
 use crate::error::ContentError;
 
@@ -112,7 +113,7 @@ pub fn render_rss(
     config: &FeedConfig,
 ) -> Result<String, ContentError> {
     let site_url = validate_site_url(&config.site_url)?;
-    let feed_url = validate_site_url(&config.feed_url)?;
+    let feed_url = validate_feed_url(&config.feed_url)?;
     let base_path = normalize_base_path(&config.base_path);
     let channel_link = if base_path.is_empty() {
         site_url.clone()
@@ -125,7 +126,7 @@ pub fn render_rss(
 
     let mut xml = String::with_capacity(4096);
     xml.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
-    xml.push_str("<rss version=\"2.0\" xmlns:atom=\"http://www.w3.org/2005/Atom\" xmlns:content=\"http://purl.org/rss/1.0/modules/content/\">\n");
+    xml.push_str("<rss version=\"2.0\" xmlns:atom=\"http://www.w3.org/2005/Atom\" xmlns:content=\"http://purl.org/rss/1.0/modules/content/\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\">\n");
     xml.push_str("  <channel>\n");
     let _ = writeln!(xml, "    <title>{}</title>", escape_xml(&config.title));
     let _ = writeln!(xml, "    <link>{}</link>", escape_xml(&channel_link));
@@ -185,9 +186,18 @@ pub fn render_rss(
             .author
             .as_deref()
             .or(config.default_author.as_deref())
-            .filter(|a| !a.trim().is_empty())
+            .map(str::trim)
+            .filter(|a| !a.is_empty())
         {
-            let _ = writeln!(xml, "      <author>{}</author>", escape_xml(author));
+            if is_rss_email_author(author) {
+                let _ = writeln!(xml, "      <author>{}</author>", escape_xml(author));
+            } else {
+                let _ = writeln!(
+                    xml,
+                    "      <dc:creator>{}</dc:creator>",
+                    escape_xml(author)
+                );
+            }
         }
         if let Some(category) = doc.frontmatter.category.as_deref() {
             let _ = writeln!(xml, "      <category>{}</category>", escape_xml(category));
@@ -221,7 +231,7 @@ pub fn render_atom(
     config: &FeedConfig,
 ) -> Result<String, ContentError> {
     let site_url = validate_site_url(&config.site_url)?;
-    let feed_url = validate_site_url(&config.feed_url)?;
+    let feed_url = validate_feed_url(&config.feed_url)?;
     let base_path = normalize_base_path(&config.base_path);
     let channel_link = if base_path.is_empty() {
         site_url.clone()
@@ -259,11 +269,31 @@ pub fn render_atom(
         "  <link href=\"{}\" rel=\"alternate\" type=\"text/html\"/>",
         escape_xml(&channel_link)
     );
-    if let Some(author) = config
+    let feed_author = config
         .default_author
         .as_deref()
-        .filter(|a| !a.trim().is_empty())
-    {
+        .map(str::trim)
+        .filter(|a| !a.is_empty())
+        .or_else(|| {
+            let needs_feed_author = items.is_empty()
+                || items.iter().any(|doc| {
+                    doc.frontmatter
+                        .author
+                        .as_deref()
+                        .is_none_or(|a| a.trim().is_empty())
+                });
+            if needs_feed_author {
+                let fallback = config.title.trim();
+                Some(if fallback.is_empty() {
+                    "Unknown"
+                } else {
+                    fallback
+                })
+            } else {
+                None
+            }
+        });
+    if let Some(author) = feed_author {
         xml.push_str("  <author>\n");
         let _ = writeln!(xml, "    <name>{}</name>", escape_xml(author));
         xml.push_str("  </author>\n");
@@ -431,13 +461,54 @@ pub(crate) fn parse_content_timestamp(raw: &str) -> Option<Timestamp> {
     if let Ok(zoned) = trimmed.parse::<Zoned>() {
         return Some(zoned.timestamp());
     }
-    let date_prefix = trimmed.get(..10).unwrap_or(trimmed);
-    if let Ok(date) = date_prefix.parse::<Date>()
+    if trimmed.len() == 10
+        && let Ok(date) = trimmed.parse::<Date>()
         && let Ok(zoned) = date.at(0, 0, 0, 0).to_zoned(TimeZone::UTC)
     {
         return Some(zoned.timestamp());
     }
     None
+}
+
+/// Parses a cutoff string for `published_as_of`. Date-only values (`YYYY-MM-DD`) cover the
+/// entire UTC calendar day (`23:59:59.999999999Z`); full timestamps compare exact instants.
+pub(crate) fn parse_cutoff_timestamp(raw: &str) -> Option<Timestamp> {
+    let trimmed = raw.trim();
+    if let Ok(ts) = trimmed.parse::<Timestamp>() {
+        return Some(ts);
+    }
+    if let Ok(zoned) = trimmed.parse::<Zoned>() {
+        return Some(zoned.timestamp());
+    }
+    if trimmed.len() == 10
+        && let Ok(date) = trimmed.parse::<Date>()
+        && let Ok(zoned) = date.at(23, 59, 59, 999_999_999).to_zoned(TimeZone::UTC)
+    {
+        return Some(zoned.timestamp());
+    }
+    None
+}
+
+/// Formats a frontmatter date/timestamp as a valid W3C Datetime (`YYYY-MM-DD` or RFC 3339) for
+/// XML sitemaps, returning `None` if unparseable.
+pub(crate) fn format_sitemap_lastmod(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.len() == 10 && trimmed.parse::<Date>().is_ok() {
+        return Some(trimmed.to_owned());
+    }
+    parse_content_timestamp(trimmed).map(format_rfc3339)
+}
+
+fn is_rss_email_author(raw: &str) -> bool {
+    let first_token = raw.split_whitespace().next().unwrap_or("");
+    let Some((local, domain)) = first_token.split_once('@') else {
+        return false;
+    };
+    !local.is_empty()
+        && !domain.is_empty()
+        && domain.contains('.')
+        && !domain.starts_with('.')
+        && !domain.ends_with('.')
 }
 
 fn format_rfc2822(ts: Timestamp) -> String {

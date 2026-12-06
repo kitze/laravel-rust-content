@@ -1,8 +1,16 @@
+use std::collections::HashSet;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Number, Value};
-use yaml_rust2::{Yaml, YamlLoader};
+use yaml_rust2::Yaml;
+use yaml_rust2::parser::{Event, Parser};
+use yaml_rust2::scanner::TScalarStyle;
 
 use crate::error::ContentError;
+
+const MAX_FRONTMATTER_BYTES: usize = 128 * 1024;
+const MAX_YAML_DEPTH: usize = 32;
+const MAX_YAML_NODES: usize = 10_000;
 
 /// Parsed YAML frontmatter metadata for a content document (blog post, changelog entry, doc page).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -117,26 +125,29 @@ pub fn parse_frontmatter(
     default_slug: Option<&str>,
     require_title: bool,
 ) -> Result<Frontmatter, ContentError> {
-    let docs =
-        YamlLoader::load_from_str(yaml_str).map_err(|err| ContentError::InvalidFrontmatter {
+    if yaml_str.len() > MAX_FRONTMATTER_BYTES {
+        return Err(ContentError::InvalidFrontmatter {
             source_name: source_name.to_owned(),
-            message: err.to_string(),
-        })?;
+            message: format!(
+                "frontmatter size {} bytes exceeds maximum of {MAX_FRONTMATTER_BYTES} bytes",
+                yaml_str.len()
+            ),
+        });
+    }
 
-    let map = match docs.into_iter().next() {
-        None | Some(Yaml::Null) => Map::new(),
-        Some(doc) => match yaml_to_json(doc) {
-            Value::Object(map) => map,
-            other => {
-                return Err(ContentError::InvalidFrontmatter {
-                    source_name: source_name.to_owned(),
-                    message: format!(
-                        "expected YAML mapping at top level, found {}",
-                        json_type_name(&other)
-                    ),
-                });
-            }
-        },
+    let doc = parse_yaml_bounded(source_name, yaml_str)?;
+    let map = match doc {
+        None | Some(Value::Null) => Map::new(),
+        Some(Value::Object(map)) => map,
+        Some(other) => {
+            return Err(ContentError::InvalidFrontmatter {
+                source_name: source_name.to_owned(),
+                message: format!(
+                    "expected YAML mapping at top level, found {}",
+                    json_type_name(&other)
+                ),
+            });
+        }
     };
 
     frontmatter_from_map(source_name, map, default_slug, require_title)
@@ -256,13 +267,12 @@ fn value_as_bool(val: Value) -> Option<bool> {
 
 fn take_tags(map: &mut Map<String, Value>) -> Vec<String> {
     let mut tags = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
     match map.remove("tags") {
         Some(Value::Array(items)) => {
             for item in items {
                 if let Some(tag) = scalar_to_string(&item)
-                    && !tags
-                        .iter()
-                        .any(|existing: &String| existing.eq_ignore_ascii_case(&tag))
+                    && seen.insert(tag.to_ascii_lowercase())
                 {
                     tags.push(tag);
                 }
@@ -271,11 +281,7 @@ fn take_tags(map: &mut Map<String, Value>) -> Vec<String> {
         Some(Value::String(csv)) => {
             for part in csv.split(',') {
                 let tag = part.trim();
-                if !tag.is_empty()
-                    && !tags
-                        .iter()
-                        .any(|existing: &String| existing.eq_ignore_ascii_case(tag))
-                {
+                if !tag.is_empty() && seen.insert(tag.to_ascii_lowercase()) {
                     tags.push(tag.to_owned());
                 }
             }
@@ -285,8 +291,177 @@ fn take_tags(map: &mut Map<String, Value>) -> Vec<String> {
     tags
 }
 
-fn yaml_to_json(yaml: Yaml) -> Value {
-    match yaml {
+enum YamlFrame {
+    Seq(Vec<Value>),
+    Map {
+        map: Map<String, Value>,
+        pending_key: Option<String>,
+    },
+}
+
+/// Iteratively parses the first YAML document into a `serde_json::Value` while enforcing strict
+/// depth, node-count, and no-alias limits (preventing billion-laughs OOM and stack overflows).
+fn parse_yaml_bounded(source_name: &str, yaml_str: &str) -> Result<Option<Value>, ContentError> {
+    let mut parser = Parser::new_from_str(yaml_str);
+    let mut stack: Vec<YamlFrame> = Vec::new();
+    let mut root: Option<Value> = None;
+    let mut nodes: usize = 0;
+
+    let invalid = |msg: String| ContentError::InvalidFrontmatter {
+        source_name: source_name.to_owned(),
+        message: msg,
+    };
+
+    loop {
+        let (event, _) = parser
+            .next_token()
+            .map_err(|err| invalid(err.to_string()))?;
+
+        match event {
+            Event::Nothing | Event::StreamStart | Event::DocumentStart => {}
+            Event::StreamEnd | Event::DocumentEnd => break,
+            Event::Alias(_) => {
+                return Err(invalid(
+                    "YAML aliases are not permitted in frontmatter".to_owned(),
+                ));
+            }
+            Event::SequenceStart(_, _) => {
+                nodes += 1;
+                if nodes > MAX_YAML_NODES {
+                    return Err(invalid(format!(
+                        "YAML frontmatter exceeds maximum of {MAX_YAML_NODES} nodes"
+                    )));
+                }
+                if stack.len() >= MAX_YAML_DEPTH {
+                    return Err(invalid(format!(
+                        "YAML frontmatter exceeds maximum nesting depth of {MAX_YAML_DEPTH}"
+                    )));
+                }
+                stack.push(YamlFrame::Seq(Vec::new()));
+            }
+            Event::SequenceEnd => {
+                let Some(YamlFrame::Seq(items)) = stack.pop() else {
+                    return Err(invalid("unbalanced YAML sequence".to_owned()));
+                };
+                insert_bounded_value(source_name, &mut stack, &mut root, Value::Array(items))?;
+            }
+            Event::MappingStart(_, _) => {
+                nodes += 1;
+                if nodes > MAX_YAML_NODES {
+                    return Err(invalid(format!(
+                        "YAML frontmatter exceeds maximum of {MAX_YAML_NODES} nodes"
+                    )));
+                }
+                if stack.len() >= MAX_YAML_DEPTH {
+                    return Err(invalid(format!(
+                        "YAML frontmatter exceeds maximum nesting depth of {MAX_YAML_DEPTH}"
+                    )));
+                }
+                stack.push(YamlFrame::Map {
+                    map: Map::new(),
+                    pending_key: None,
+                });
+            }
+            Event::MappingEnd => {
+                let Some(YamlFrame::Map { map, pending_key }) = stack.pop() else {
+                    return Err(invalid("unbalanced YAML mapping".to_owned()));
+                };
+                if pending_key.is_some() {
+                    return Err(invalid("incomplete YAML mapping entry".to_owned()));
+                }
+                insert_bounded_value(source_name, &mut stack, &mut root, Value::Object(map))?;
+            }
+            Event::Scalar(val, style, _, tag) => {
+                nodes += 1;
+                if nodes > MAX_YAML_NODES {
+                    return Err(invalid(format!(
+                        "YAML frontmatter exceeds maximum of {MAX_YAML_NODES} nodes"
+                    )));
+                }
+                let json_val = yaml_scalar_to_json(val, style, tag);
+                insert_bounded_value(source_name, &mut stack, &mut root, json_val)?;
+            }
+        }
+    }
+
+    Ok(root)
+}
+
+fn insert_bounded_value(
+    source_name: &str,
+    stack: &mut [YamlFrame],
+    root: &mut Option<Value>,
+    value: Value,
+) -> Result<(), ContentError> {
+    match stack.last_mut() {
+        None => {
+            *root = Some(value);
+            Ok(())
+        }
+        Some(YamlFrame::Seq(items)) => {
+            items.push(value);
+            Ok(())
+        }
+        Some(YamlFrame::Map { map, pending_key }) => {
+            if let Some(key) = pending_key.take() {
+                if map.insert(key.clone(), value).is_some() {
+                    return Err(ContentError::InvalidFrontmatter {
+                        source_name: source_name.to_owned(),
+                        message: format!("duplicate key '{key}' in YAML mapping"),
+                    });
+                }
+            } else {
+                *pending_key = Some(json_value_to_key(value));
+            }
+            Ok(())
+        }
+    }
+}
+
+fn json_value_to_key(value: Value) -> String {
+    match value {
+        Value::String(s) => s,
+        Value::Number(n) => n.to_string(),
+        Value::Bool(b) => b.to_string(),
+        Value::Null => "null".to_owned(),
+        other => other.to_string(),
+    }
+}
+
+fn yaml_scalar_to_json(
+    val: String,
+    style: TScalarStyle,
+    tag: Option<yaml_rust2::parser::Tag>,
+) -> Value {
+    if style != TScalarStyle::Plain {
+        return Value::String(val);
+    }
+    if let Some(tag) = tag {
+        if tag.handle == "tag:yaml.org,2002:" {
+            return match tag.suffix.as_str() {
+                "bool" => match val.as_str() {
+                    "true" | "True" | "TRUE" => Value::Bool(true),
+                    "false" | "False" | "FALSE" => Value::Bool(false),
+                    _ => Value::Null,
+                },
+                "int" => val
+                    .parse::<i64>()
+                    .map(|i| Value::Number(Number::from(i)))
+                    .unwrap_or(Value::Null),
+                "float" => val
+                    .parse::<f64>()
+                    .ok()
+                    .and_then(Number::from_f64)
+                    .map(Value::Number)
+                    .unwrap_or(Value::Null),
+                "null" => Value::Null,
+                _ => Value::String(val),
+            };
+        }
+        return Value::String(val);
+    }
+
+    match Yaml::from_str(&val) {
         Yaml::Null | Yaml::BadValue => Value::Null,
         Yaml::Boolean(b) => Value::Bool(b),
         Yaml::Integer(i) => Value::Number(Number::from(i)),
@@ -297,22 +472,7 @@ fn yaml_to_json(yaml: Yaml) -> Value {
             .map(Value::Number)
             .unwrap_or(Value::String(raw)),
         Yaml::String(s) => Value::String(s),
-        Yaml::Array(arr) => Value::Array(arr.into_iter().map(yaml_to_json).collect()),
-        Yaml::Hash(hash) => {
-            let mut map = Map::new();
-            for (k, v) in hash {
-                let key = match k {
-                    Yaml::String(s) => s,
-                    Yaml::Integer(i) => i.to_string(),
-                    Yaml::Boolean(b) => b.to_string(),
-                    Yaml::Real(r) => r,
-                    other => format!("{other:?}"),
-                };
-                map.insert(key, yaml_to_json(v));
-            }
-            Value::Object(map)
-        }
-        Yaml::Alias(id) => Value::String(format!("*alias_{id}")),
+        _ => Value::String(val),
     }
 }
 
@@ -365,12 +525,13 @@ pub fn validate_slug(source_name: &str, raw: &str) -> Result<String, ContentErro
     }
     if trimmed
         .chars()
-        .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '?' | '#' | '\\'))
+        .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '?' | '#' | '\\' | '%'))
     {
         return Err(ContentError::InvalidSlug {
             source_name: source_name.to_owned(),
             slug: raw.to_owned(),
-            reason: "slug must not contain whitespace, control chars, '?', '#', or '\\'".to_owned(),
+            reason: "slug must not contain whitespace, control chars, '?', '#', '\\', or '%'"
+                .to_owned(),
         });
     }
     for segment in trimmed.split('/') {
