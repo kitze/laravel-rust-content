@@ -201,7 +201,7 @@ Zero\-latency embedded Markdown and YAML frontmatter content engine for Laravel 
 
 # laravel-rust-content
 
-Zero-latency embedded **Markdown + YAML frontmatter** content engine for **Laravel for Rust** (`laravel-rust >= 0.2.0`), built for blogs, changelogs, and documentation sites.
+Zero-latency embedded **Markdown + YAML frontmatter** content engine for **Laravel for Rust** (`laravel-rust >= 0.3.0`), built for blogs, changelogs, and documentation sites.
 
 ## Features
 
