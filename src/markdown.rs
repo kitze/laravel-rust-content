@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 use pulldown_cmark::{CodeBlockKind, CowStr, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
@@ -47,14 +47,32 @@ pub fn render_markdown(markdown: &str, options: &RenderOptions) -> RenderedMarkd
         cmark_opts |= Options::ENABLE_SMART_PUNCTUATION;
     }
 
-    // Check for an explicit `<!-- more -->` or `<!-- excerpt -->` marker before full parse.
-    let explicit_excerpt_md = extract_before_excerpt_marker(markdown);
-
-    // Collect raw events so we can extract heading text before emitting the opening `<hN id="...">`.
-    let raw_events: Vec<Event<'_>> = Parser::new_ext(markdown, cmark_opts).collect();
+    // Collect raw events with byte offsets in a single pass so we can extract heading text,
+    // reserve footnote definition IDs, and locate explicit excerpt markers accurately.
+    let mut raw_events: Vec<Event<'_>> = Vec::new();
+    let mut explicit_excerpt_offset: Option<usize> = None;
+    for (event, range) in Parser::new_ext(markdown, cmark_opts).into_offset_iter() {
+        if explicit_excerpt_offset.is_none()
+            && let Event::Html(ref html) | Event::InlineHtml(ref html) = event
+            && EXCERPT_MARKERS
+                .iter()
+                .any(|marker| html.trim().eq_ignore_ascii_case(marker))
+        {
+            explicit_excerpt_offset = Some(range.start);
+        }
+        raw_events.push(event);
+    }
+    let explicit_excerpt_md = explicit_excerpt_offset.map(|pos| &markdown[..pos]);
 
     let mut toc = Vec::new();
-    let mut used_ids: HashSet<String> = HashSet::new();
+    let mut used_ids: HashSet<String> = raw_events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Start(Tag::FootnoteDefinition(label)) => Some(label.to_string()),
+            _ => None,
+        })
+        .collect();
+    let mut next_id_suffix: HashMap<String, usize> = HashMap::new();
     let mut plain_text = String::with_capacity(markdown.len() / 2);
     let mut first_paragraph = String::new();
     let mut capturing_first_paragraph = false;
@@ -103,7 +121,7 @@ pub fn render_markdown(markdown: &str, options: &RenderOptions) -> RenderedMarkd
                             generated
                         }
                     });
-                let unique_id = deduplicate_id(&base_id, &mut used_ids);
+                let unique_id = deduplicate_id(&base_id, &mut used_ids, &mut next_id_suffix);
 
                 toc.push(Heading {
                     level: depth,
@@ -355,33 +373,42 @@ fn is_safe_url(raw: &str) -> bool {
     }
 }
 
-fn extract_before_excerpt_marker(markdown: &str) -> Option<&str> {
-    let lower = markdown.to_ascii_lowercase();
-    for marker in EXCERPT_MARKERS {
-        if let Some(pos) = lower.find(marker) {
-            return Some(&markdown[..pos]);
-        }
-    }
-    None
-}
-
 pub(crate) fn extract_plain_text(markdown: &str) -> String {
     let opts = Options::ENABLE_TABLES
         | Options::ENABLE_FOOTNOTES
         | Options::ENABLE_STRIKETHROUGH
         | Options::ENABLE_TASKLISTS
         | Options::ENABLE_HEADING_ATTRIBUTES;
-    strip_markdown_to_plain_text(markdown, opts).trim().to_owned()
+    strip_markdown_to_plain_text(markdown, opts)
+        .trim()
+        .to_owned()
 }
 
 fn strip_markdown_to_plain_text(markdown: &str, opts: Options) -> String {
     let mut out = String::new();
+    let mut in_code_block = false;
     for event in Parser::new_ext(markdown, opts) {
         match event {
+            Event::Start(Tag::CodeBlock(_)) => {
+                in_code_block = true;
+            }
+            Event::End(TagEnd::CodeBlock) => {
+                in_code_block = false;
+            }
+            _ if in_code_block => {}
             Event::Text(t) | Event::Code(t) => push_plain_inline(&mut out, &t),
-            Event::SoftBreak | Event::HardBreak | Event::End(TagEnd::Paragraph)
-                if !out.ends_with(' ') && !out.is_empty() =>
-            {
+            Event::SoftBreak
+            | Event::HardBreak
+            | Event::End(
+                TagEnd::Paragraph
+                | TagEnd::Heading(_)
+                | TagEnd::Item
+                | TagEnd::TableCell
+                | TagEnd::TableRow
+                | TagEnd::TableHead
+                | TagEnd::BlockQuote(_)
+                | TagEnd::FootnoteDefinition,
+            ) if !out.ends_with([' ', '\n']) && !out.is_empty() => {
                 out.push(' ');
             }
             _ => {}
@@ -391,20 +418,24 @@ fn strip_markdown_to_plain_text(markdown: &str, opts: Options) -> String {
 }
 
 fn truncate_excerpt(input: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
     let collapsed: String = input.split_whitespace().collect::<Vec<_>>().join(" ");
     let count = collapsed.chars().count();
     if count <= max_chars {
         return collapsed;
     }
 
+    let budget = max_chars - 1;
     let mut cut = collapsed
         .char_indices()
-        .nth(max_chars)
+        .nth(budget)
         .map_or(collapsed.len(), |(idx, _)| idx);
 
-    // Back off to the nearest word boundary if it keeps at least half the budget.
+    // Back off to the nearest word boundary if it keeps at least half the character budget.
     if let Some(space_pos) = collapsed[..cut].rfind(' ')
-        && space_pos >= cut / 2
+        && collapsed[..space_pos].chars().count() >= budget / 2
     {
         cut = space_pos;
     }
@@ -459,17 +490,21 @@ fn heading_level_to_u8(level: HeadingLevel) -> u8 {
     }
 }
 
-fn deduplicate_id(base: &str, used: &mut HashSet<String>) -> String {
+fn deduplicate_id(
+    base: &str,
+    used: &mut HashSet<String>,
+    next: &mut HashMap<String, usize>,
+) -> String {
     if used.insert(base.to_owned()) {
         return base.to_owned();
     }
-    let mut suffix = 2usize;
+    let suffix = next.entry(base.to_owned()).or_insert(2);
     loop {
         let candidate = format!("{base}-{suffix}");
+        *suffix += 1;
         if used.insert(candidate.clone()) {
             return candidate;
         }
-        suffix += 1;
     }
 }
 

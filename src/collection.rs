@@ -1,3 +1,4 @@
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -75,9 +76,7 @@ impl ContentDocument {
 
         let mut frontmatter = match split.frontmatter_yaml {
             Some(yaml) => {
-                let require_title =
-                    options.require_frontmatter_title && rendered.first_h1.is_none();
-                parse_frontmatter(source_name, yaml, None, require_title)?
+                parse_frontmatter(source_name, yaml, None, options.require_frontmatter_title)?
             }
             None => {
                 let slug = validate_slug(source_name, &derive_slug_from_source(source_name))?;
@@ -149,13 +148,19 @@ impl ContentDocument {
             .unwrap_or(&self.excerpt)
     }
 
-    /// Returns the most recent timestamp string (`updated` if set, otherwise `date`).
+    /// Returns the most recent valid timestamp string (`updated` if parseable, otherwise `date` if parseable).
     #[must_use]
     pub fn last_modified(&self) -> Option<&str> {
         self.frontmatter
             .updated
             .as_deref()
-            .or(self.frontmatter.date.as_deref())
+            .filter(|s| parse_content_timestamp(s).is_some())
+            .or_else(|| {
+                self.frontmatter
+                    .date
+                    .as_deref()
+                    .filter(|s| parse_content_timestamp(s).is_some())
+            })
     }
 
     /// Builds a lightweight [`ContentSummary`] without full Markdown or HTML body.
@@ -422,22 +427,24 @@ impl ContentCollection {
             }
         }
 
-        // Sort newest parsed date first; undated docs come last; ties break by slug ascending.
-        documents.sort_by(|a, b| {
-            let date_a = a.frontmatter.date.as_deref();
-            let date_b = b.frontmatter.date.as_deref();
-            match (date_b, date_a) {
-                (Some(db), Some(da)) => {
-                    let ord = match (parse_content_timestamp(db), parse_content_timestamp(da)) {
-                        (Some(tb), Some(ta)) => tb.cmp(&ta),
-                        _ => db.cmp(da),
-                    };
-                    ord.then_with(|| a.slug().cmp(b.slug()))
-                }
-                (Some(_), None) => std::cmp::Ordering::Greater,
-                (None, Some(_)) => std::cmp::Ordering::Less,
-                (None, None) => a.slug().cmp(b.slug()),
-            }
+        // Sort newest parsed date first; unparseable dates follow in reverse lexicographical order;
+        // undated docs come last; ties break by slug ascending.
+        #[derive(PartialEq, Eq, PartialOrd, Ord)]
+        enum DateSortKey {
+            Parsed(Reverse<jiff::Timestamp>),
+            Unparseable(Reverse<String>),
+            Missing,
+        }
+
+        documents.sort_by_cached_key(|doc| {
+            let key = match doc.frontmatter.date.as_deref() {
+                Some(raw) => match parse_content_timestamp(raw) {
+                    Some(ts) => DateSortKey::Parsed(Reverse(ts)),
+                    None => DateSortKey::Unparseable(Reverse(raw.to_owned())),
+                },
+                None => DateSortKey::Missing,
+            };
+            (key, doc.slug().to_owned())
         });
 
         let mut by_slug = HashMap::with_capacity(documents.len());
@@ -499,23 +506,30 @@ impl ContentCollection {
             .collect()
     }
 
-    /// Published documents whose `date` (if present) is on or before `as_of_iso` (e.g. `"2026-12-04"`
-    /// or `"2026-12-04T12:00:00Z"`).
+    /// Published documents whose `date` (if present) is parseable and on or before `as_of_iso`
+    /// (e.g. `"2026-12-04"` or `"2026-12-04T12:00:00Z"`). Returns an empty list if `as_of_iso` is
+    /// not a valid date/timestamp; use [`Self::try_published_as_of`] to distinguish invalid cutoffs.
     #[must_use]
     pub fn published_as_of(&self, as_of_iso: &str) -> Vec<&ContentDocument> {
-        let cutoff_ts = parse_cutoff_timestamp(as_of_iso);
-        self.documents
+        self.try_published_as_of(as_of_iso).unwrap_or_default()
+    }
+
+    /// Fallible variant of [`Self::published_as_of`] that returns [`ContentError::InvalidConfig`]
+    /// when `as_of_iso` cannot be parsed as a valid ISO date or RFC 3339 timestamp.
+    pub fn try_published_as_of(&self, as_of_iso: &str) -> Result<Vec<&ContentDocument>, ContentError> {
+        let cutoff = parse_cutoff_timestamp(as_of_iso).ok_or_else(|| {
+            ContentError::InvalidConfig(format!("invalid publication cutoff '{as_of_iso}'"))
+        })?;
+        Ok(self
+            .documents
             .iter()
             .filter(|doc| {
                 doc.is_published()
                     && doc.frontmatter.date.as_deref().is_none_or(|d| {
-                        match (parse_content_timestamp(d), cutoff_ts) {
-                            (Some(doc_ts), Some(cutoff)) => doc_ts <= cutoff,
-                            _ => d <= as_of_iso,
-                        }
+                        parse_content_timestamp(d).is_some_and(|doc_ts| doc_ts <= cutoff)
                     })
             })
-            .collect()
+            .collect())
     }
 
     /// Draft documents (`draft == true`), sorted newest-first.
@@ -540,42 +554,48 @@ impl ContentCollection {
         self.get(slug).filter(|doc| doc.is_published())
     }
 
-    /// Published documents matching `tag` (case-insensitive or matching tag slug).
+    /// Published documents matching `tag` (exact case-insensitive name, or unique tag slug).
     #[must_use]
     pub fn by_tag(&self, tag: &str) -> Vec<&ContentDocument> {
         let needle = tag.trim();
         if needle.is_empty() {
             return Vec::new();
         }
-        let needle_slug = slugify(needle);
-        self.documents
-            .iter()
+        let published = self.published();
+        let tags = self.tags_for(&published);
+        let Some(resolved) = resolve_tag_name(&tags, needle) else {
+            return Vec::new();
+        };
+        published
+            .into_iter()
             .filter(|doc| {
-                doc.is_published()
-                    && doc
-                        .frontmatter
-                        .tags
-                        .iter()
-                        .any(|t| t.eq_ignore_ascii_case(needle) || slugify(t) == needle_slug)
+                doc.frontmatter
+                    .tags
+                    .iter()
+                    .any(|t| t.eq_ignore_ascii_case(resolved))
             })
             .collect()
     }
 
-    /// Published documents matching `category` (case-insensitive or matching category slug).
+    /// Published documents matching `category` (exact case-insensitive name, or unique category slug).
     #[must_use]
     pub fn by_category(&self, category: &str) -> Vec<&ContentDocument> {
         let needle = category.trim();
         if needle.is_empty() {
             return Vec::new();
         }
-        let needle_slug = slugify(needle);
-        self.documents
-            .iter()
+        let published = self.published();
+        let categories = self.categories_for(&published);
+        let Some(resolved) = resolve_category_name(&categories, needle) else {
+            return Vec::new();
+        };
+        published
+            .into_iter()
             .filter(|doc| {
-                doc.is_published()
-                    && doc.frontmatter.category.as_deref().is_some_and(|c| {
-                        c.eq_ignore_ascii_case(needle) || slugify(c) == needle_slug
-                    })
+                doc.frontmatter
+                    .category
+                    .as_deref()
+                    .is_some_and(|c| c.eq_ignore_ascii_case(resolved))
             })
             .collect()
     }
@@ -642,30 +662,19 @@ impl ContentCollection {
         let tags = self.tags_for(&base_docs);
         let categories = self.categories_for(&base_docs);
 
-        let active_tag = query
-            .tag
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .and_then(|needle| {
-                let needle_slug = slugify(needle);
-                tags.iter()
-                    .find(|t| t.tag.eq_ignore_ascii_case(needle) || t.slug == needle_slug)
-                    .map(|t| t.tag.clone())
-            });
-
-        let active_category = query
+        let tag_needle = query.tag.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let category_needle = query
             .category
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .and_then(|needle| {
-                let needle_slug = slugify(needle);
-                categories
-                    .iter()
-                    .find(|c| c.category.eq_ignore_ascii_case(needle) || c.slug == needle_slug)
-                    .map(|c| c.category.clone())
-            });
+            .filter(|s| !s.is_empty());
+
+        let active_tag = tag_needle.and_then(|needle| resolve_tag_name(&tags, needle).map(str::to_owned));
+        let active_category = category_needle
+            .and_then(|needle| resolve_category_name(&categories, needle).map(str::to_owned));
+
+        let unresolved_filter = (tag_needle.is_some() && active_tag.is_none())
+            || (category_needle.is_some() && active_category.is_none());
 
         let search_trimmed = query
             .search
@@ -678,32 +687,36 @@ impl ContentCollection {
             .map(normalize_search_terms)
             .unwrap_or_default();
 
-        let mut filtered: Vec<(usize, usize, &ContentDocument)> = base_indexed
-            .into_iter()
-            .filter(|(_, doc)| {
-                let tag_ok = active_tag.as_deref().is_none_or(|t| {
-                    doc.frontmatter
-                        .tags
-                        .iter()
-                        .any(|dt| dt.eq_ignore_ascii_case(t))
-                });
-                let cat_ok = active_category.as_deref().is_none_or(|c| {
-                    doc.frontmatter
-                        .category
-                        .as_deref()
-                        .is_some_and(|dc| dc.eq_ignore_ascii_case(c))
-                });
-                tag_ok && cat_ok
-            })
-            .filter_map(|(doc_idx, doc)| {
-                if search_terms.is_empty() {
-                    Some((0, doc_idx, doc))
-                } else {
-                    let score = score_indexed_document(&self.search_index[doc_idx], &search_terms);
-                    (score > 0).then_some((score, doc_idx, doc))
-                }
-            })
-            .collect();
+        let mut filtered: Vec<(usize, usize, &ContentDocument)> = if unresolved_filter {
+            Vec::new()
+        } else {
+            base_indexed
+                .into_iter()
+                .filter(|(_, doc)| {
+                    let tag_ok = active_tag.as_deref().is_none_or(|t| {
+                        doc.frontmatter
+                            .tags
+                            .iter()
+                            .any(|dt| dt.eq_ignore_ascii_case(t))
+                    });
+                    let cat_ok = active_category.as_deref().is_none_or(|c| {
+                        doc.frontmatter
+                            .category
+                            .as_deref()
+                            .is_some_and(|dc| dc.eq_ignore_ascii_case(c))
+                    });
+                    tag_ok && cat_ok
+                })
+                .filter_map(|(doc_idx, doc)| {
+                    if search_terms.is_empty() {
+                        Some((0, doc_idx, doc))
+                    } else {
+                        let score = score_indexed_document(&self.search_index[doc_idx], &search_terms);
+                        (score > 0).then_some((score, doc_idx, doc))
+                    }
+                })
+                .collect()
+        };
 
         if !search_terms.is_empty() {
             filtered.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
@@ -812,7 +825,7 @@ impl ContentCollection {
 
         let mut entries = Vec::new();
         for doc in self.published() {
-            let loc = join_url(&base, &prefix, doc.slug());
+            let loc = build_content_url(&base, &prefix, Some(doc.slug()))?;
             let image = doc.frontmatter.cover.as_deref().map(|cover| {
                 if cover.starts_with("http://") || cover.starts_with("https://") {
                     cover.to_owned()
@@ -1101,12 +1114,63 @@ pub(crate) fn normalize_base_path(raw: &str) -> String {
     }
 }
 
-pub(crate) fn join_url(site_url: &str, base_path: &str, slug: &str) -> String {
-    let site = site_url.trim_end_matches('/');
-    let clean_slug = slug.trim_matches('/');
-    if base_path.is_empty() {
-        format!("{site}/{clean_slug}")
-    } else {
-        format!("{site}{base_path}/{clean_slug}")
+pub(crate) fn build_content_url(
+    site_url: &str,
+    base_path: &str,
+    slug: Option<&str>,
+) -> Result<String, ContentError> {
+    let mut url = Url::parse(site_url).map_err(|err| {
+        ContentError::InvalidConfig(format!("invalid site_url '{site_url}': {err}"))
+    })?;
+    let extra_segments: Vec<&str> = base_path
+        .split('/')
+        .chain(slug.into_iter().flat_map(|s| s.split('/')))
+        .filter(|s| !s.is_empty())
+        .collect();
+    if extra_segments.is_empty() {
+        return Ok(site_url.trim_end_matches('/').to_owned());
     }
+    {
+        let mut segments = url.path_segments_mut().map_err(|()| {
+            ContentError::InvalidConfig("site_url cannot contain path segments".to_owned())
+        })?;
+        segments.pop_if_empty();
+        for seg in extra_segments {
+            segments.push(seg);
+        }
+    }
+    Ok(url.into())
+}
+
+fn resolve_tag_name<'a>(tags: &'a [TagCount], needle: &str) -> Option<&'a str> {
+    if let Some(exact) = tags.iter().find(|t| t.tag.eq_ignore_ascii_case(needle)) {
+        return Some(exact.tag.as_str());
+    }
+    let needle_slug = slugify(needle);
+    if needle_slug.is_empty() {
+        return None;
+    }
+    let mut matches = tags
+        .iter()
+        .filter(|t| !t.slug.is_empty() && t.slug == needle_slug);
+    let first = matches.next()?;
+    matches.next().is_none().then_some(first.tag.as_str())
+}
+
+fn resolve_category_name<'a>(categories: &'a [CategoryCount], needle: &str) -> Option<&'a str> {
+    if let Some(exact) = categories
+        .iter()
+        .find(|c| c.category.eq_ignore_ascii_case(needle))
+    {
+        return Some(exact.category.as_str());
+    }
+    let needle_slug = slugify(needle);
+    if needle_slug.is_empty() {
+        return None;
+    }
+    let mut matches = categories
+        .iter()
+        .filter(|c| !c.slug.is_empty() && c.slug == needle_slug);
+    let first = matches.next()?;
+    matches.next().is_none().then_some(first.category.as_str())
 }

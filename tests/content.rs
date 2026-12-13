@@ -585,3 +585,271 @@ fn handles_symlink_cycles_in_root_symlinks_and_dangling_symlinks_safely() {
     assert_eq!(loaded.len(), 1);
     assert!(loaded.get_published("hello").is_some());
 }
+
+#[test]
+fn date_sort_is_total_order_and_published_as_of_rejects_invalid_dates() {
+    let entries = [
+        (
+            "a.md",
+            "---\ntitle: A\ndate: 2024-12-31T23:00:00Z\n---\nA",
+        ),
+        (
+            "b.md",
+            "---\ntitle: B\ndate: 2025-01-01T00:30:00+02:00\n---\nB",
+        ),
+        (
+            "c.md",
+            "---\ntitle: C\ndate: 2025-01-01 (estimated)\n---\nC",
+        ),
+    ];
+    let perms = [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ];
+    for perm in perms {
+        let ordered = [entries[perm[0]], entries[perm[1]], entries[perm[2]]];
+        let col = ContentCollection::from_embedded(&ordered).unwrap();
+        let slugs: Vec<&str> = col.published().iter().map(|d| d.slug()).collect();
+        assert_eq!(slugs, vec!["a", "b", "c"]);
+    }
+
+    let col = ContentCollection::from_embedded(&[
+        ("future.md", "---\ntitle: Future\ndate: 2026-01-01\n---\nF"),
+        ("impossible.md", "---\ntitle: Bad\ndate: 2025-02-30\n---\nI"),
+        ("valid.md", "---\ntitle: Valid\ndate: 2025-04-08\n---\nV"),
+        ("undated.md", "---\ntitle: Undated\n---\nU"),
+    ])
+    .unwrap();
+
+    // Invalid cutoff returns Err in try_published_as_of and empty in published_as_of.
+    assert!(matches!(
+        col.try_published_as_of("April 8, 2025"),
+        Err(ContentError::InvalidConfig(_))
+    ));
+    assert!(col.published_as_of("April 8, 2025").is_empty());
+
+    // Valid cutoff includes valid + undated, excludes future and impossible calendar dates.
+    let res = col.try_published_as_of("2025-04-08").unwrap();
+    let slugs: Vec<&str> = res.iter().map(|d| d.slug()).collect();
+    assert_eq!(slugs, vec!["valid", "undated"]);
+}
+
+#[test]
+fn serde_round_trip_preserves_search_and_block_separators() {
+    let md = "---\ntitle: Guide\n---\n# Introduction\n\nWelcome to the docs.\n\n<!-- more -->\n\n- Alpha\n- Beta\n\n| ColA | ColB |\n| --- | --- |\n| CellOne | CellTwo |\n\n```rust\nlet secret_code_only_token = 42;\n```\n";
+    let doc = ContentDocument::parse("guide.md", md).unwrap();
+    assert_eq!(doc.excerpt, "Introduction Welcome to the docs.");
+
+    let orig_col = ContentCollection::from_documents(vec![doc.clone()]).unwrap();
+    let json = serde_json::to_string(&doc).unwrap();
+    let restored: ContentDocument = serde_json::from_str(&json).unwrap();
+    let restored_col = ContentCollection::from_documents(vec![restored]).unwrap();
+
+    assert!(orig_col.search("secret_code_only_token").is_empty());
+    assert!(restored_col.search("secret_code_only_token").is_empty());
+    assert_eq!(orig_col.search("Alpha").len(), 1);
+    assert_eq!(restored_col.search("Alpha").len(), 1);
+    assert!(restored_col.search("AlphaBeta").is_empty());
+    assert!(restored_col.search("CellOneCellTwo").is_empty());
+    assert_eq!(restored_col.search("CellOne").len(), 1);
+}
+
+#[test]
+fn resolves_colliding_facets_and_unknown_browse_filters_consistently() {
+    let col = ContentCollection::from_embedded(&[
+        ("p-c.md", "---\ntitle: C\ntags: [C]\ncategory: C\n---\nBody"),
+        ("p-cpp.md", "---\ntitle: C++\ntags: [\"C++\"]\ncategory: \"C++\"\n---\nBody"),
+        ("p-cs.md", "---\ntitle: C#\ntags: [\"C#\"]\ncategory: \"C#\"\n---\nBody"),
+        (
+            "p-foo-space.md",
+            "---\ntitle: Foo Space\ntags: [\"Foo Bar\"]\n---\nBody",
+        ),
+        (
+            "p-foo-dash.md",
+            "---\ntitle: Foo Dash\ntags: [\"Foo-Bar\"]\n---\nBody",
+        ),
+    ])
+    .unwrap();
+
+    assert_eq!(col.by_tag("C++").len(), 1);
+    assert_eq!(col.by_tag("C++")[0].slug(), "p-cpp");
+    let browsed_cpp = col.browse(&BrowseQuery {
+        tag: Some("C++".into()),
+        ..BrowseQuery::default()
+    });
+    assert_eq!(browsed_cpp.total, 1);
+    assert_eq!(browsed_cpp.active_tag.as_deref(), Some("C++"));
+    assert_eq!(browsed_cpp.items[0].slug(), "p-cpp");
+
+    assert_eq!(col.by_category("C#").len(), 1);
+    assert_eq!(col.by_category("C#")[0].slug(), "p-cs");
+
+    assert_eq!(col.by_tag("Foo-Bar").len(), 1);
+    assert_eq!(col.by_tag("Foo-Bar")[0].slug(), "p-foo-dash");
+
+    // Unknown browse filters return zero items rather than unfiltered results.
+    let unknown_tag = col.browse(&BrowseQuery {
+        tag: Some("nonexistent-tag".into()),
+        ..BrowseQuery::default()
+    });
+    assert_eq!(unknown_tag.total, 0);
+    assert!(unknown_tag.items.is_empty());
+    assert!(unknown_tag.active_tag.is_none());
+    assert!(!unknown_tag.tags.is_empty());
+
+    let unknown_combo = col.browse(&BrowseQuery {
+        tag: Some("nonexistent-tag".into()),
+        category: Some("C++".into()),
+        ..BrowseQuery::default()
+    });
+    assert_eq!(unknown_combo.total, 0);
+
+    // Whitespace-only filter is treated as omitted.
+    let blank_filter = col.browse(&BrowseQuery {
+        tag: Some("   ".into()),
+        ..BrowseQuery::default()
+    });
+    assert_eq!(blank_filter.total, 5);
+}
+
+#[test]
+fn handles_footnote_heading_id_collisions_excerpt_markers_dedup_and_truncation() {
+    // Heading ID must not collide with footnote definition ID.
+    let md = "# Notes\n\nReference[^notes].\n\n[^notes]: Additional information.\n";
+    let rendered = render_markdown(md, &RenderOptions::default());
+    assert!(rendered.html.contains(r#"<h1 id="notes-2">Notes</h1>"#));
+    assert!(rendered.html.contains(r#"id="notes""#));
+    assert!(rendered.html.contains(r##"href="#notes""##));
+
+    // Excerpt markers inside fenced/inline code are ignored; earlier marker wins regardless of type.
+    let code_marker = "Intro `<!-- more -->` text.\n\n```html\n<!-- more -->\n```\n\nReal intro.\n\n<!-- excerpt -->\n\nMiddle.\n\n<!-- more -->\n\nTail.\n";
+    let rendered_marker = render_markdown(code_marker, &RenderOptions::default());
+    assert!(rendered_marker.excerpt.contains("Real intro."));
+    assert!(!rendered_marker.excerpt.contains("Middle."));
+
+    // Repeated heading deduplication scales linearly (1000 identical headings).
+    let many_headings = "# Repeat\n\n".repeat(1_000);
+    let rendered_many = render_markdown(&many_headings, &RenderOptions::default());
+    assert_eq!(rendered_many.toc.len(), 1_000);
+    assert_eq!(rendered_many.toc[0].id, "repeat");
+    assert_eq!(rendered_many.toc[999].id, "repeat-1000");
+
+    // Truncation respects excerpt_max_chars including ellipsis, for ASCII and multibyte Unicode.
+    let long_word = "a".repeat(100);
+    let opts = RenderOptions::default().excerpt_max_chars(32);
+    let trunc_ascii = render_markdown(&long_word, &opts);
+    assert!(trunc_ascii.excerpt.chars().count() <= 32);
+    assert!(trunc_ascii.excerpt.ends_with('…'));
+
+    let long_unicode = format!("{} {}", "é".repeat(20), "ü".repeat(40));
+    let trunc_uni = render_markdown(&long_unicode, &opts);
+    assert!(trunc_uni.excerpt.chars().count() <= 32);
+}
+
+#[test]
+fn preserves_valid_date_on_bad_updated_stabilizes_atom_undated_and_encodes_urls() {
+    let col_v1 = ContentCollection::from_embedded(&[
+        (
+            "bad-updated.md",
+            "---\ntitle: Bad Updated\ndate: 2025-04-08\nupdated: yesterday\n---\nHello",
+        ),
+        ("undated.md", "---\ntitle: Undated\n---\nAlways here"),
+    ])
+    .unwrap();
+    assert_eq!(
+        col_v1.get("bad-updated").unwrap().last_modified(),
+        Some("2025-04-08")
+    );
+
+    let cfg = FeedConfig::new(
+        "Docs",
+        "https://example.com/root",
+        "/developer guides",
+        "https://example.com/atom.xml",
+        "Desc",
+    );
+    let atom_v1 = col_v1.to_atom(&cfg).unwrap();
+    let rss_v1 = col_v1.to_rss(&cfg).unwrap();
+    let sitemap_v1 = col_v1
+        .sitemap_entries("https://example.com/root", "/developer guides")
+        .unwrap();
+
+    assert!(atom_v1.contains("https://example.com/root/developer%20guides/bad-updated"));
+    assert!(rss_v1.contains("https://example.com/root/developer%20guides/bad-updated"));
+    assert!(rss_v1.contains("<link>https://example.com/root/developer%20guides</link>"));
+    assert_eq!(
+        sitemap_v1[0].loc,
+        "https://example.com/root/developer%20guides/bad-updated"
+    );
+    assert_eq!(sitemap_v1[0].lastmod.as_deref(), Some("2025-04-08"));
+
+    // Adding a newer dated document must NOT change the undated Atom entry's <updated> timestamp.
+    let col_v2 = ContentCollection::from_embedded(&[
+        (
+            "bad-updated.md",
+            "---\ntitle: Bad Updated\ndate: 2025-04-08\nupdated: yesterday\n---\nHello",
+        ),
+        ("undated.md", "---\ntitle: Undated\n---\nAlways here"),
+        ("newest.md", "---\ntitle: Newest\ndate: 2026-06-01\n---\nNew"),
+    ])
+    .unwrap();
+    let atom_v2 = col_v2.to_atom(&cfg).unwrap();
+    let extract_undated_ts = |xml: &str| -> String {
+        let doc = XmlDoc::parse(xml).unwrap();
+        doc.descendants()
+            .find(|n| {
+                n.has_tag_name("entry")
+                    && n.children()
+                        .any(|c| c.has_tag_name("title") && c.text() == Some("Undated"))
+            })
+            .unwrap()
+            .children()
+            .find(|c| c.has_tag_name("updated"))
+            .unwrap()
+            .text()
+            .unwrap()
+            .to_owned()
+    };
+    assert_eq!(extract_undated_ts(&atom_v1), "1970-01-01T00:00:00Z");
+    assert_eq!(extract_undated_ts(&atom_v2), "1970-01-01T00:00:00Z");
+}
+
+#[test]
+fn strips_case_insensitive_extensions_and_enforces_required_frontmatter_title() {
+    assert_eq!(
+        laravel_rust_content::derive_slug_from_source("docs/Guide.MD"),
+        "docs/guide"
+    );
+    assert_eq!(
+        laravel_rust_content::derive_slug_from_source("Guide.MDX"),
+        "guide"
+    );
+    assert_eq!(
+        laravel_rust_content::derive_slug_from_source("Guide.Markdown"),
+        "guide"
+    );
+
+    // Frontmatter present without `title` must fail when require_frontmatter_title = true even if H1 exists.
+    let fm_no_title = "---\nauthor: Alice\n---\n\n# Article heading\n";
+    assert!(matches!(
+        ContentDocument::parse("a.md", fm_no_title),
+        Err(ContentError::MissingField { ref field, .. }) if field == "title"
+    ));
+
+    // Explicitly disabling require_frontmatter_title allows H1 fallback.
+    let relaxed = ContentDocument::parse_with_options(
+        "a.md",
+        fm_no_title,
+        &RenderOptions::default().require_frontmatter_title(false),
+    )
+    .unwrap();
+    assert_eq!(relaxed.title(), "Article heading");
+
+    // Frontmatter-less document still uses H1 fallback under default options.
+    let no_fm = ContentDocument::parse("plain.md", "# Plain Heading\n\nBody").unwrap();
+    assert_eq!(no_fm.title(), "Plain Heading");
+}

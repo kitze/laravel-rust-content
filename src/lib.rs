@@ -56,13 +56,27 @@ impl ServiceProvider for ContentServiceProvider {
         app.singleton(async |app| {
             let cfg = app.config().section::<ContentConfig>().clone();
             if let Some(dir) = cfg.normalized_dir() {
-                let collection =
-                    ContentCollection::from_dir_with_options(dir, &cfg.render_options())
-                        .map(|c| c.with_include_drafts(cfg.include_drafts))
-                        .map_err(|err| {
-                            tracing::error!(dir, error = %err, "Failed to load CONTENT_DIR");
-                            laravel::Error::from(err)
-                        })?;
+                let dir = dir.to_owned();
+                let dir_for_log = dir.clone();
+                let options = cfg.render_options();
+                let include_drafts = cfg.include_drafts;
+                let collection = tokio::task::spawn_blocking(move || {
+                    ContentCollection::from_dir_with_options(&dir, &options)
+                })
+                .await
+                .map_err(|err| {
+                    tracing::error!(
+                        dir = %dir_for_log,
+                        error = %err,
+                        "Failed to join CONTENT_DIR loader task"
+                    );
+                    laravel::Error::from(std::io::Error::other(err))
+                })?
+                .map(|c| c.with_include_drafts(include_drafts))
+                .map_err(|err| {
+                    tracing::error!(dir = %dir_for_log, error = %err, "Failed to load CONTENT_DIR");
+                    laravel::Error::from(err)
+                })?;
                 Ok(collection)
             } else {
                 Ok(ContentCollection::empty().with_include_drafts(cfg.include_drafts))

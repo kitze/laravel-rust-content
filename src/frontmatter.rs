@@ -497,11 +497,16 @@ pub fn derive_slug_from_source(source_name: &str) -> String {
         .trim_start_matches('/')
         .trim_end_matches('/');
 
-    let without_ext = stripped
-        .strip_suffix(".mdx")
-        .or_else(|| stripped.strip_suffix(".markdown"))
-        .or_else(|| stripped.strip_suffix(".md"))
-        .unwrap_or(stripped);
+    let without_ext = match stripped.rsplit_once('.') {
+        Some((stem, ext))
+            if ["md", "mdx", "markdown"]
+                .iter()
+                .any(|supported| ext.eq_ignore_ascii_case(supported)) =>
+        {
+            stem
+        }
+        _ => stripped,
+    };
 
     let segments: Vec<String> = without_ext
         .split('/')

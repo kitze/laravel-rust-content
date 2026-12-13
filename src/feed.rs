@@ -8,7 +8,7 @@ use laravel::http::{Method, Request, Response, StatusCode, header};
 use sha2::{Digest, Sha256};
 
 use crate::collection::{
-    ContentCollection, ContentDocument, join_url, normalize_base_path, validate_feed_url,
+    ContentCollection, ContentDocument, build_content_url, normalize_base_path, validate_feed_url,
     validate_site_url,
 };
 use crate::error::ContentError;
@@ -115,11 +115,7 @@ pub fn render_rss(
     let site_url = validate_site_url(&config.site_url)?;
     let feed_url = validate_feed_url(&config.feed_url)?;
     let base_path = normalize_base_path(&config.base_path);
-    let channel_link = if base_path.is_empty() {
-        site_url.clone()
-    } else {
-        format!("{site_url}{base_path}")
-    };
+    let channel_link = build_content_url(&site_url, &base_path, None)?;
 
     let limit = config.max_items.unwrap_or(documents.len());
     let items: Vec<&ContentDocument> = documents.iter().copied().take(limit).collect();
@@ -159,7 +155,7 @@ pub fn render_rss(
     }
 
     for doc in items {
-        let link = join_url(&site_url, &base_path, doc.slug());
+        let link = build_content_url(&site_url, &base_path, Some(doc.slug()))?;
         xml.push_str("    <item>\n");
         let _ = writeln!(
             xml,
@@ -233,11 +229,7 @@ pub fn render_atom(
     let site_url = validate_site_url(&config.site_url)?;
     let feed_url = validate_feed_url(&config.feed_url)?;
     let base_path = normalize_base_path(&config.base_path);
-    let channel_link = if base_path.is_empty() {
-        site_url.clone()
-    } else {
-        format!("{site_url}{base_path}")
-    };
+    let channel_link = build_content_url(&site_url, &base_path, None)?;
 
     let limit = config.max_items.unwrap_or(documents.len());
     let items: Vec<&ContentDocument> = documents.iter().copied().take(limit).collect();
@@ -303,12 +295,12 @@ pub fn render_atom(
     }
 
     for doc in items {
-        let link = join_url(&site_url, &base_path, doc.slug());
+        let link = build_content_url(&site_url, &base_path, Some(doc.slug()))?;
         let entry_updated = doc
             .last_modified()
             .and_then(parse_content_timestamp)
             .map(format_rfc3339)
-            .unwrap_or_else(|| feed_updated.clone());
+            .unwrap_or_else(|| "1970-01-01T00:00:00Z".to_owned());
 
         xml.push_str("  <entry>\n");
         let _ = writeln!(xml, "    <id>{}</id>", escape_xml(&link));
